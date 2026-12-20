@@ -77,7 +77,7 @@ input[disabled], select[disabled], input[readonly] { background: #eceeed; color:
   display: flex; flex-direction: column; justify-content: center; min-height: 104px; padding: 14px;
   background: #fff; border: 1px solid var(--line); border-radius: 12px; color: var(--text); text-decoration: none;
 }
-.tile .num { font-size: 1.6rem; font-weight: 800; color: var(--green-dark); word-break: break-all; }
+.tile .num { font-size: 1.6rem; font-weight: 800; color: var(--green-dark); overflow-wrap: anywhere; }
 .tile .lbl { font-weight: 600; }
 .tile small { color: var(--muted); }
 .tile.off .num { color: #9aa29e; }
@@ -131,6 +131,17 @@ input[disabled], select[disabled], input[readonly] { background: #eceeed; color:
 .pbtot div { background: #f6f8f7; border-radius: 8px; padding: 8px 10px; }
 .pbtot span { display: block; font-size: .85rem; color: var(--muted); }
 .pbtot b { font-size: 1.1rem; }
+
+/* Phase 3 */
+.calc { background: #f6f8f7; border-radius: 10px; padding: 10px 12px; margin: 12px 0; }
+.calc .dl { margin: 0; }
+.out { color: #8a1c00; }
+.sched { width: 100%; border-collapse: collapse; font-size: .95rem; }
+.sched th, .sched td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
+.sched th:nth-child(2), .sched td:nth-child(2) { text-align: right; }
+.sched tr.paid td { color: var(--muted); }
+.sched tr.late td { color: #8a1c00; font-weight: 700; }
+.nav a { font-size: .78rem; }
 
 @media print {
   .rtext { border: 0; }

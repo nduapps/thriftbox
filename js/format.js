@@ -173,3 +173,16 @@ export function toCSV(rows) {
     return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }).join(',')).join('\r\n');
 }
+
+// Add k months (day kept, or the month's last day) or k weeks to "YYYY-MM-DD".
+export function addPeriods(ymd, k, unit) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  if (unit === 'weeks') return new Date(Date.UTC(y, m - 1, d) + k * 7 * 864e5).toISOString().slice(0, 10);
+  const total = (m - 1) + k, yy = y + Math.floor(total / 12), mm = ((total % 12) + 12) % 12;
+  const dim = new Date(Date.UTC(yy, mm + 1, 0)).getUTCDate();
+  return `${yy}-${String(mm + 1).padStart(2, '0')}-${String(Math.min(d, dim)).padStart(2, '0')}`;
+}
+export function addDays(ymd, n) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d) + n * 864e5).toISOString().slice(0, 10);
+}

@@ -11,7 +11,7 @@ import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '2.0.0 (Phase 2)';
+const APP_VERSION = '3.0.0 (Phase 3)';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -50,7 +50,7 @@ document.title = t('appName');
 $('#title').textContent = t('appName');
 
 // ---------- state ----------
-const S = { user: null, email: '', settings: null, access: null, index: null, money: null, subs: [], accessSub: null, indexSub: null, moneySub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home' };
+const S = { user: null, email: '', settings: null, access: null, index: null, money: null, loanIndex: null, subs: [], accessSub: null, indexSub: null, moneySub: null, loanSub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home' };
 const role = () => S.access?.role;
 const isAdmin = () => role() === 'admin';
 const isStaff = () => ['admin', 'chairman', 'treasurer'].includes(role());
@@ -146,7 +146,7 @@ function watchAccess() {
     }
     const first = !S.access, roleChanged = S.access && (S.access.role !== d.role || S.access.memberId !== d.memberId);
     S.access = d;
-    if (canReadAll()) { watchIndex(); watchMoney(); } else stopIndex();
+    if (canReadAll()) { watchIndex(); watchMoney(); watchLoans(); } else stopIndex();
     if (first || roleChanged) route();
   }, showError);
 }
@@ -165,6 +165,7 @@ function watchIndex() {
 function stopIndex() {
   if (S.indexSub) S.indexSub(); S.indexSub = null; S.index = null;
   if (S.moneySub) S.moneySub(); S.moneySub = null; S.money = null;
+  if (S.loanSub) S.loanSub(); S.loanSub = null; S.loanIndex = null;
 }
 // Index values look like "Name|status|regularAmount|joinDate" (older ones only "Name|status").
 function parseIdx(id, v) {
@@ -181,7 +182,7 @@ function watchMoney() {
   S.moneySub = onSnapshot(doc(db, 'summary', 'money'), snap => {
     const first = S.money == null;
     S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
-    if (['home', 'owing'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal'].includes(S.route))) route();
+    if (['home', 'owing', 'loans'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment'].includes(S.route))) route();
     else if (S.route === 'savings') savingsTotals();
   }, () => {});
 }
@@ -193,7 +194,8 @@ const ROUTES = {
   savings, contribution: id => id ? moneyForm('contribution', id) : picker('contribution'),
   payment: id => id ? moneyForm('payment', id) : picker('payment'),
   withdrawal: id => id ? moneyForm('withdrawal', id) : picker('withdrawal'),
-  receipt: receiptView, approvals, owing, import: importScreen
+  receipt: receiptView, approvals, owing, import: importScreen,
+  loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment')
 };
 function route() {
   if (!S.access) return;
@@ -209,13 +211,16 @@ const ICON = {
   home: '<svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v10h-6v-6H9v6H3z"/></svg>',
   members: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M1 21c0-4 4-7 8-7s8 3 8 7z"/><circle cx="18" cy="9" r="3"/><path d="M17 14c3 0 6 2 6 6h-5"/></svg>',
   savings: '<svg viewBox="0 0 24 24"><path d="M3 8h18v12H3z" opacity=".35"/><path d="M3 6h14v2H3zM16 12h5v4h-5z"/><circle cx="12" cy="4" r="2.5"/></svg>',
+  loans: '<svg viewBox="0 0 24 24"><path d="M12 2l9 5v2H3V7zM5 10h2v7H5zm4 0h2v7H9zm4 0h2v7h-2zm4 0h2v7h-2zM3 19h18v3H3z"/></svg>',
   more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/></svg>'
 };
 function showNav(r) {
-  const items = role() === 'member' ? [['home', 'navHome'], ['more', 'navMore']] : [['home', 'navHome'], ['members', 'navMembers'], ['savings', 'navSavings'], ['more', 'navMore']];
+  const items = role() === 'member' ? [['home', 'navHome'], ['loans', 'navLoans'], ['more', 'navMore']]
+    : [['home', 'navHome'], ['members', 'navMembers'], ['savings', 'navSavings'], ['loans', 'navLoans'], ['more', 'navMore']];
   const el = $('#nav'); el.hidden = false;
   const on = k => r === k || (k === 'members' && r.startsWith('member')) || (k === 'more' && ['settings', 'users', 'user-edit', 'requests', 'log', 'import'].includes(r))
-    || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r));
+    || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r))
+    || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -440,10 +445,12 @@ function home() {
   const tt = S.money ? (S.money.t || {}) : null;
   const m = v => tt ? F.money(v || 0) : '…';
   const tiles = [['tileMembers', count == null ? '…' : String(count), '#/members'],
-    ['tileSavings', m(tt && tt.savings), '#/savings'], ['tileLoans'], ['tileRepayments'],
-    ['tileCash', m(tt && tt.cash), '#/savings', tt ? t('bankLine', { amount: F.money(tt.bank || 0) }) : ''], ['tileOverdue']];
+    ['tileSavings', m(tt && tt.savings), '#/savings'], ['tileLoans', m(tt && tt.loansOut), '#/loans'],
+    ['tileRepaymentsMonth', m(tt && S.money.rm && S.money.rm[F.today().slice(0, 7)]), '#/loans'],
+    ['tileCash', m(tt && tt.cash), '#/savings', tt ? t('bankLine', { amount: F.money(tt.bank || 0) }) : ''],
+    ['tileOverdue', S.loanIndex && S.money ? String(activeLoans().filter(r => r.st.overdue).length) : '…', '#/loans']];
   view(`<section class="tiles">${tiles.map(([k, v, href, sub]) => href
-    ? `<a class="tile" href="${href}"><span class="num">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
+    ? `<a class="tile" href="${href}"><span class="num${String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
     : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>`);
 }
 
@@ -493,7 +500,9 @@ async function memberView(id) {
     <section class="card" id="pbcard"><div class="row-between"><h2>${t('passbook')}</h2>
       <button class="btn small" id="pbprint">${t('print')}</button></div><div id="passbook">${loadingHtml()}</div></section>`);
   $('#pbprint').onclick = () => window.print();
+  $('#view').insertAdjacentHTML('beforeend', `<section class="card"><h2>${t('navLoans')}</h2><div id="mloans">${loadingHtml()}</div></section>`);
   loadPassbook(id);
+  loadMemberLoans(id, $('#mloans'));
 }
 
 async function memberForm(id) {
@@ -760,7 +769,7 @@ function baseEntry(type, f) {
     receiptNo: nextReceipt(), type, category: f.category || null, origType: f.origType || null,
     memberId: f.memberId || null, memberName: f.memberName || null, amount: f.amount,
     account: f.account || 'none', bankRef: f.bankRef || '', date: f.date, year: S.settings.currentYear,
-    note: f.note || '', status: f.status, reverses: f.reverses || null,
+    note: f.note || '', status: f.status, reverses: f.reverses || null, loanId: f.loanId || null, interest: f.interest ?? null,
     createdBy: S.email, createdByName: (S.access && S.access.name) || S.email, createdAt: serverTimestamp()
   };
 }
@@ -776,13 +785,19 @@ function moneyDelta(e, sign) {
       break;
     case 'payment': tt.fees = a; m.f = a; break;
     case 'withdrawal': tt.savings = -a; m.s = -a; tt.withdrawals = a; break;
+    case 'disbursement': tt.loansOut = a; tt.interest = (e.interest || 0) * sign; m.lo = a; break;
+    case 'repayment': tt.loansOut = -a; tt.repaid = a; m.lo = -a; break;
+    case 'writeoff': tt.loansOut = -a; tt.writtenOff = a; m.lo = -a; break;
     default: break; // openingCash: cash/bank only
   }
-  if (e.account === 'cash' || e.account === 'bank') tt[e.account] = e.type === 'withdrawal' ? -a : a;
+  if (e.account === 'cash' || e.account === 'bank') {
+    tt[e.account] = e.type === 'withdrawal' ? -a : e.type === 'disbursement' ? -(e.amount - (e.interest || 0)) * sign : a;
+  }
   return { tt, m };
 }
 function addMoney(acc, e, sign) { // add an entry's effect into a plain {t,b} object
   const { tt, m } = moneyDelta(e, sign);
+  if (e.type === 'repayment') { acc.rm = acc.rm || {}; const k = e.date.slice(0, 7); acc.rm[k] = (acc.rm[k] || 0) + e.amount * sign; }
   for (const k in tt) acc.t[k] = (acc.t[k] || 0) + tt[k];
   if (e.memberId && Object.keys(m).length) {
     const b = acc.b[e.memberId] = acc.b[e.memberId] || {};
@@ -797,6 +812,7 @@ function writeMoney(w, acc, lastEntry, lastPaid) {
     for (const k in acc.b[id]) data.b[id][k] = increment(acc.b[id][k]);
   }
   if (lastPaid) (data.b[lastPaid.id] = data.b[lastPaid.id] || {}).l = lastPaid.value;
+  if (acc.rm) { data.rm = {}; for (const k in acc.rm) data.rm[k] = increment(acc.rm[k]); }
   w.set(doc(db, 'summary', 'money'), data, { merge: true });
 }
 function applyMoney(w, e, sign, lastEntry) {
@@ -813,7 +829,7 @@ const typeLabel = e => e.type === 'contribution' ? t(e.category === 'shares' ? '
   : e.type === 'payment' ? t('cat_' + e.category)
   : e.type === 'opening' ? t(e.category === 'shares' ? 'type_openingShares' : 'type_opening')
   : t('type_' + e.type);
-const signOf = e => (e.type === 'withdrawal' || e.type === 'reversal') ? -1 : 1;
+const signOf = e => ['withdrawal', 'reversal', 'disbursement', 'writeoff'].includes(e.type) ? -1 : 1;
 const statusTag = e => e.status === 'pending' ? `<span class="tag pend">${t('st_pending')}</span>`
   : e.status === 'rejected' ? `<span class="tag rej">${t('st_rejected')}</span>`
   : e.reversedBy ? `<span class="tag rej">${t('st_reversed')}</span>` : '';
@@ -875,8 +891,11 @@ function picker(kind) {
     <ul id="list" class="list mt"></ul>`);
   const draw = () => {
     const q = $('#q').value.toLowerCase().trim();
-    const rows = indexRows().filter(r => r.status === 'active' && (!q || r.name.toLowerCase().includes(q) || F.memberNo(r.id).toLowerCase().includes(q))).slice(0, 80);
-    $('#list').innerHTML = rows.length ? rows.map(r => `<li><a href="#/${kind}/${r.id}"><span>${esc(r.name)}</span><small>${F.memberNo(r.id)}</small></a></li>`).join('')
+    const borrowers = new Set(activeLoans().map(l => l.memberId));
+    const busy = new Set(loanRows().filter(l => OPEN.includes(l.status)).map(l => l.memberId));
+    const rows = indexRows().filter(r => r.status === 'active' && (!q || r.name.toLowerCase().includes(q) || F.memberNo(r.id).toLowerCase().includes(q)))
+      .filter(r => kind !== 'repayment' || borrowers.has(r.id)).slice(0, 80);
+    $('#list').innerHTML = rows.length ? rows.map(r => `<li><a href="#/${kind}/${r.id}"><span>${esc(r.name)}</span><small>${F.memberNo(r.id)}${kind === 'apply' && busy.has(r.id) ? ' · ' + t('hasOpenLoan') : ''}</small></a></li>`).join('')
       : `<li class="empty">${t('noMembers')}</li>`;
   };
   $('#q').oninput = draw;
@@ -941,7 +960,8 @@ function receiptText(e) {
   const st = S.settings, lines = [st.name, t('receipt') + ': ' + e.receiptNo, t('date') + ': ' + F.fmtYMD(e.date)];
   if (e.memberName) lines.push(t('memberLine', { name: e.memberName, id: F.memberNo(e.memberId) }));
   lines.push(typeLabel(e) + ': ' + (signOf(e) < 0 ? '-' : '') + F.money(e.amount) + ' (' + st.currency + ')');
-  if (e.account === 'cash' || e.account === 'bank') lines.push((e.type === 'withdrawal' ? t('paidFrom') : t('paidInto')) + ': ' + t(e.account) + (e.bankRef ? ' (' + t('refShort') + ' ' + e.bankRef + ')' : ''));
+  if (e.type === 'disbursement') lines.push(t('interestDeducted') + ': ' + F.money(e.interest || 0), t('amountReceived') + ': ' + F.money(e.amount - (e.interest || 0)));
+  if (e.account === 'cash' || e.account === 'bank') lines.push((['withdrawal', 'disbursement'].includes(e.type) ? t('paidFrom') : t('paidInto')) + ': ' + t(e.account) + (e.bankRef ? ' (' + t('refShort') + ' ' + e.bankRef + ')' : ''));
   if (e.reverses) lines.push(t('correctsReceipt', { no: e.reverses }));
   if (e.note) lines.push(t('noteLabel') + ': ' + e.note);
   if (e.status !== 'approved') lines.push(t('statusLabel') + ': ' + t('st_' + e.status));
@@ -980,11 +1000,12 @@ async function receiptView(no) {
       if (ph) wa = 'https://wa.me/' + ph.replace(/\D/g, '') + '?text=' + encodeURIComponent(receiptText(e));
     } catch (err) { /* offline */ }
   }
-  const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && e.type !== 'reversal';
+  const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && !['reversal', 'writeoff'].includes(e.type);
   view(`<section class="card"><h1>${t('receipt')}</h1><pre class="rtext">${esc(receiptText(e))}</pre>
     <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button><button class="btn" id="copy">${t('copy')}</button></div>
     ${wa ? `<a class="btn block" href="${wa}" target="_blank" rel="noopener">${t('whatsappMember')}</a>` : ''}
     ${canRecord() && e.type === 'contribution' ? `<a class="btn block" href="#/contribution">${t('recordAnother')}</a>` : ''}
+    ${e.loanId ? `<a class="btn block" href="#/loan/${esc(e.loanId)}">${t('openLoan')}</a>` : ''}
     ${e.reverses ? `<a class="btn block" href="#/receipt/${esc(e.reverses)}">${t('openOriginal')}</a>` : ''}
     ${e.reversedBy ? `<a class="btn block" href="#/receipt/${esc(e.reversedBy)}">${t('openCorrection')}</a>` : ''}
     ${canReverse ? `<div id="revbox"><button class="btn block" id="rev">${t('reverseEntry')}</button></div>` : ''}</section>`);
@@ -999,7 +1020,7 @@ async function receiptView(no) {
       const reason = $('#rv-reason').value.trim();
       if (!reason) return toast(t('errReason'));
       const r = baseEntry('reversal', { category: e.category, origType: e.type, memberId: e.memberId, memberName: e.memberName, amount: e.amount,
-        account: e.account, date: F.today(), note: reason, status: 'pending', reverses: e.receiptNo });
+        account: e.account, date: F.today(), note: reason, status: 'pending', reverses: e.receiptNo, loanId: e.loanId, interest: e.interest });
       const b = writeBatch(db);
       b.set(doc(db, 'entries', r.receiptNo), r);
       addLog(b, 'entry_reversal', `${r.receiptNo} → ${e.receiptNo} ${F.money(e.amount)}`);
@@ -1018,8 +1039,10 @@ async function approvals() {
   try { s = await getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))); }
   catch (e) { return view(errBox(e)); }
   const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date));
-  if (!rows.length) return view(`<h1>${t('pendingList')}</h1><p class="muted">${t('nothingPending')}</p>`);
-  view(`<h1>${t('pendingList')}</h1><ul class="list">${rows.map((e, i) => `<li class="item">
+  const apps = loanRows().filter(r => r.status === 'applied');
+  const appsHtml = apps.length ? `<h2>${t('loanApplications')}</h2><ul class="list">${apps.map(loanRow).join('')}</ul><h2>${t('pendingEntries')}</h2>` : '';
+  if (!rows.length) return view(`<h1>${t('pendingList')}</h1>${appsHtml}<p class="muted">${t('nothingPending')}</p>`);
+  view(`<h1>${t('pendingList')}</h1>${appsHtml}<ul class="list">${rows.map((e, i) => `<li class="item">
     <div class="row-between"><strong>${esc(typeLabel(e))}</strong><b class="amt ${signOf(e) < 0 ? 'out' : ''}">${F.money(e.amount)}</b></div>
     <div>${e.memberName ? esc(e.memberName) + ' · ' : ''}${F.fmtYMD(e.date)}</div>
     <small class="muted">${esc(e.receiptNo)}${e.reverses ? ' · ' + t('correctsReceipt', { no: esc(e.reverses) }) : ''} · ${t('recordedBy')}: ${esc(e.createdByName)}</small>
@@ -1042,6 +1065,17 @@ async function decide(e, approve, btn) {
       if (o.reversedBy) return toast(t('alreadyReversed'));
       applyMoney(b, o, -1, e.receiptNo);
       b.update(doc(db, 'entries', e.reverses), { reversedBy: e.receiptNo });
+      if (o.type === 'repayment') {
+        b.update(doc(db, 'loans', o.loanId), { repaid: increment(-o.amount), lastEntry: e.receiptNo, status: 'active' });
+        setLoanIdx(b, o.loanId, 'active');
+      } else if (o.type === 'disbursement') {
+        b.update(doc(db, 'loans', o.loanId), { status: 'cancelled', lastEntry: e.receiptNo });
+        setLoanIdx(b, o.loanId, 'cancelled');
+      }
+    } else if (e.type === 'writeoff') {
+      applyMoney(b, e, 1);
+      b.update(doc(db, 'loans', e.loanId), { status: 'writtenOff', lastEntry: e.receiptNo });
+      setLoanIdx(b, e.loanId, 'writtenOff');
     } else applyMoney(b, e, 1);
   }
   addLog(b, approve ? 'approved' : 'rejected', `${e.receiptNo} ${typeLabel(e)} ${F.money(e.amount)}`);
@@ -1083,12 +1117,14 @@ async function loadPassbook(id) {
   if (!rows.length) { el.innerHTML = `<p class="muted">${t('noEntries')}</p>`; return; }
   const tot = { s: 0, sh: 0, f: 0 };
   const html = rows.map(e => {
+    let touchesSavings = false;
     if (e.status === 'approved') {
       const base = e.type === 'reversal' ? { type: e.origType, category: e.category, amount: e.amount, account: 'none', memberId: id } : { ...e, account: 'none' };
       const { m } = moneyDelta(base, e.type === 'reversal' ? -1 : 1);
       tot.s += m.s || 0; tot.sh += m.sh || 0; tot.f += m.f || 0;
+      touchesSavings = !!m.s;
     }
-    return entryRow(e, `<small class="muted">${t('savingsAfter', { amount: F.money(tot.s) })}</small>`, false);
+    return entryRow(e, touchesSavings ? `<small class="muted">${t('savingsAfter', { amount: F.money(tot.s) })}</small>` : '', false);
   }).join('');
   el.innerHTML = `<div class="pbtot"><div><span>${t('tileSavings')}</span><b>${F.money(tot.s)}</b></div>
     ${S.settings.shareCapital ? `<div><span>${t('tileShares')}</span><b>${F.money(tot.sh)}</b></div>` : ''}
@@ -1246,4 +1282,385 @@ function saveOpeningCash() {
   addLog(b, 'openingCash', `${t('cash')} ${F.money(cash)}, ${t('bank')} ${F.money(bank)}`);
   commit(b, t('saved'));
   go('savings');
+}
+
+// =====================================================================
+// PHASE 3: loans
+// =====================================================================
+const OPEN = ['applied', 'approved', 'active'];
+const MAX_GUARANTEES = 3;
+
+function newLoanId() {
+  const c = deviceCode();
+  const n = (parseInt(localStorage.getItem('tb.lseq') || '0', 10) || 0) + 1;
+  localStorage.setItem('tb.lseq', String(n));
+  return `L${c}${String(n).padStart(5, '0')}`;
+}
+// Flat interest: principal × rate × term, converted when the rate period and term unit differ.
+function loanTerms(principal, term, st) {
+  const num = st.ratePeriod === 'month' && st.termUnit === 'weeks' ? 12 : 1;
+  const den = st.ratePeriod === 'year' ? (st.termUnit === 'weeks' ? 52 : 12) : (st.termUnit === 'weeks' ? 52 : 1);
+  const interest = Math.round(principal * st.interestBp * term * num / (10000 * den));
+  const instalment = Math.floor(principal / term);
+  return { interest, instalment, last: principal - instalment * (term - 1), received: principal - interest };
+}
+
+// Loan index: one small document listing every loan, so lists cost one read.
+const LI_KEYS = ['memberId', 'memberName', 'principal', 'interest', 'term', 'termUnit', 'start', 'status', 'guarantorId', 'guarantorName', 'instalment', 'approvedBy'];
+const liValue = L => LI_KEYS.map(k => String(L[k] ?? '').replace(/\|/g, ' ')).join('|');
+function liParse(id, v) {
+  const p = String(v).split('|'), o = { loanId: id };
+  LI_KEYS.forEach((k, i) => { o[k] = p[i] || ''; });
+  ['principal', 'interest', 'term', 'instalment'].forEach(k => { o[k] = Number(o[k]) || 0; });
+  return o;
+}
+const loanRows = () => Object.entries(S.loanIndex || {}).map(([id, v]) => liParse(id, v));
+function setLoanIdx(w, loanId, status, extra = {}) {
+  const L = loanRows().find(r => r.loanId === loanId);
+  if (!L) return;
+  w.set(doc(db, 'summary', 'loanIndex'), { l: { [loanId]: liValue({ ...L, ...extra, status }) } }, { merge: true });
+}
+function watchLoans() {
+  if (S.loanSub) return;
+  S.loanSub = onSnapshot(doc(db, 'summary', 'loanIndex'), snap => {
+    const first = S.loanIndex == null;
+    S.loanIndex = snap.exists() ? (snap.data().l || {}) : {};
+    if (['home', 'loans'].includes(S.route) || (first && ['repayment', 'apply'].includes(S.route))) route();
+  }, () => {});
+}
+
+// Repayment schedule and where a loan stands today.
+function schedule(L) {
+  const out = [];
+  for (let k = 0; k < L.term; k++) {
+    out.push({ date: F.addPeriods(L.start, k + 1, L.termUnit), amount: k === L.term - 1 ? L.principal - L.instalment * (L.term - 1) : L.instalment });
+  }
+  return out;
+}
+function loanState(L, repaid) {
+  const today = F.today(), grace = F.addDays(today, -7);
+  let cum = 0, cumToday = 0, cumGrace = 0, next = null;
+  for (const s of schedule(L)) {
+    cum += s.amount;
+    if (s.date <= today) cumToday = cum;
+    if (s.date <= grace) cumGrace = cum;
+    if (!next && cum > repaid) next = { ...s, remaining: cum - repaid };
+  }
+  return { repaid, outstanding: L.principal - repaid, dueNow: Math.max(0, cumToday - repaid), overdue: cumGrace > repaid, next };
+}
+function repaidOf(L) {
+  const lo = S.money && S.money.b && S.money.b[L.memberId] && S.money.b[L.memberId].lo;
+  return Math.max(0, L.principal - (lo || 0));
+}
+const activeLoans = () => loanRows().filter(r => r.status === 'active' && r.start).map(r => ({ ...r, st: loanState(r, repaidOf(r)) }));
+const guarantees = gid => loanRows().filter(r => r.guarantorId === gid && OPEN.includes(r.status)).length;
+
+function loanRow(r, amountHtml, sub) {
+  return `<li><a href="#/loan/${esc(r.loanId)}" class="erow"><span class="grow"><span>${esc(r.memberName)}</span>
+    <small>${sub || (t('guarantorShort') + ': ' + esc(r.guarantorName))}</small></span>
+    <b class="amt">${amountHtml || F.money(r.principal)}</b></a></li>`;
+}
+
+// ---------- loans page ----------
+function loans() {
+  if (role() === 'member') return myLoans();
+  if (!canReadAll()) return go('home');
+  if (!S.loanIndex || !S.money) return view(loadingHtml());
+  const rows = loanRows(), tt = S.money.t || {}, month = F.today().slice(0, 7);
+  const applied = rows.filter(r => r.status === 'applied'), approved = rows.filter(r => r.status === 'approved');
+  const active = activeLoans().sort((a, b) => a.memberName.localeCompare(b.memberName));
+  const overdue = active.filter(r => r.st.overdue);
+  const week = F.addDays(F.today(), 7);
+  const soon = active.filter(r => !r.st.overdue && r.st.next && r.st.next.date <= week);
+  const sec = (title, list, fn) => list.length ? `<h2>${title} (${list.length})</h2><ul class="list">${list.map(fn).join('')}</ul>` : '';
+  view(`<section class="tiles">
+      <div class="tile"><span class="num sm">${F.money(tt.loansOut || 0)}</span><span class="lbl">${t('tileLoans')}</span></div>
+      <div class="tile"><span class="num sm">${F.money(tt.interest || 0)}</span><span class="lbl">${t('tileInterest')}</span></div>
+      <div class="tile"><span class="num sm">${F.money((S.money.rm || {})[month] || 0)}</span><span class="lbl">${t('tileRepaymentsMonth')}</span></div>
+      <div class="tile"><span class="num sm">${overdue.length}</span><span class="lbl">${t('tileOverdue')}</span></div></section>
+    ${canRecord() ? `<div class="stack"><a class="btn primary big block" href="#/repayment">${t('recordRepayment')}</a>
+      <a class="btn block" href="#/apply">${t('newApplication')}</a></div>` : ''}
+    ${sec(t('loanApplications'), applied, r => loanRow(r))}
+    ${sec(t('readyToPay'), approved, r => loanRow(r))}
+    ${sec(t('overdueList'), overdue, r => loanRow(r, `<span class="out">${F.money(r.st.dueNow)}</span>`, t('overdueSince', { date: F.fmtYMD(r.st.next ? r.st.next.date : '') })))}
+    ${sec(t('dueSoon'), soon, r => loanRow(r, F.money(r.st.next.remaining), t('dueOn', { date: F.fmtYMD(r.st.next.date) })))}
+    ${sec(t('activeLoans'), active, r => loanRow(r, F.money(r.st.outstanding), t('outstandingOf', { amount: F.money(r.principal) })))}
+    ${!applied.length && !approved.length && !active.length ? `<p class="muted">${t('noLoans')}</p>` : ''}`);
+}
+
+async function myLoans() {
+  const mid = S.access.memberId;
+  if (!mid) return view(`<section class="card"><p>${t('notLinkedYet')}</p></section>`);
+  view(`<h1>${t('myLoans')}</h1><div id="mloans">${loadingHtml()}</div>`);
+  const list = await loadMemberLoans(mid, $('#mloans'));
+  if (list && !list.some(l => OPEN.includes(l.status))) $('#mloans').insertAdjacentHTML('afterbegin', `<a class="btn primary big block" href="#/apply">${t('applyForLoan')}</a>`);
+}
+async function loadMemberLoans(mid, el) {
+  let s;
+  try { s = await getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50))); }
+  catch (e) { if (el) el.innerHTML = errBox(e); return null; }
+  const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => ((b.appliedAt && b.appliedAt.toMillis()) || 0) - ((a.appliedAt && a.appliedAt.toMillis()) || 0));
+  if (el) el.innerHTML = list.length ? `<ul class="list mt">${list.map(L => `<li><a href="#/loan/${esc(L.loanId)}" class="erow"><span class="grow">
+      <span>${F.money(L.principal)} · ${t('ls_' + L.status)}</span><small>${t('termText', { n: L.term, unit: t(L.termUnit) })}</small></span>
+      <b class="amt">${L.status === 'active' ? F.money(L.principal - (L.repaid || 0)) : ''}</b></a></li>`).join('')}</ul>`
+    : `<p class="muted">${t('noLoans')}</p>`;
+  return list;
+}
+
+// ---------- apply for a loan ----------
+async function applyForm(arg) {
+  const isMember = role() === 'member';
+  const mid = isMember ? S.access.memberId : arg;
+  if (!isMember && !canRecord()) return go('home');
+  if (!mid) return isMember ? go('loans') : picker('apply');
+  view(loadingHtml());
+  const st = S.settings;
+  let idx = S.index, openLoan = null, savingsBal = 0;
+  try {
+    if (!idx) { const s = await getDoc(doc(db, 'summary', 'memberIndex')); idx = s.exists() ? (s.data().m || {}) : {}; }
+    if (isMember) {
+      const [ls, es] = await Promise.all([
+        getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50))),
+        getDocs(query(collection(db, 'entries'), where('memberId', '==', mid), limit(500)))]);
+      openLoan = ls.docs.map(d => d.data()).find(l => OPEN.includes(l.status)) || null;
+      es.docs.map(d => d.data()).filter(e => e.status === 'approved').forEach(e => {
+        const base = e.type === 'reversal' ? { type: e.origType, category: e.category, amount: e.amount, account: 'none' } : { ...e, account: 'none' };
+        savingsBal += moneyDelta(base, e.type === 'reversal' ? -1 : 1).m.s || 0;
+      });
+    } else {
+      openLoan = loanRows().find(r => r.memberId === mid && OPEN.includes(r.status)) || null;
+      savingsBal = (S.money && S.money.b && S.money.b[mid] && S.money.b[mid].s) || 0;
+    }
+  } catch (e) { return view(errBox(e)); }
+  const rows = Object.entries(idx).map(([id, v]) => parseIdx(id, v)).sort((a, b) => a.name.localeCompare(b.name));
+  const me = rows.find(r => r.id === mid);
+  if (!me) return view(`<p class="pad">${t('memberNotFound')}</p>`);
+  if (openLoan) return view(`<section class="card"><h1>${t('newApplication')}</h1><p class="warn">${t('alreadyHasLoan', { name: esc(me.name) })}</p>
+    <a class="btn primary block" href="#/loan/${esc(openLoan.loanId)}">${t('openLoan')}</a></section>`);
+  const limitAmt = Math.floor(savingsBal * st.loanMultiple);
+  const gOpts = rows.filter(r => r.status === 'active' && r.id !== mid).map(r => {
+    const n = isMember ? 0 : guarantees(r.id);
+    return `<option value="${r.id}"${n >= MAX_GUARANTEES ? ' disabled' : ''}>${esc(r.name)} (${F.memberNo(r.id)})${n ? ' · ' + t('guaranteesCount', { n }) : ''}</option>`;
+  }).join('');
+  view(`<section class="card"><h1>${t('newApplication')}</h1>
+    <p class="lead">${esc(me.name)} <span class="muted">${F.memberNo(mid)}</span></p>
+    <p class="muted">${t('limitLine', { savings: F.money(savingsBal), n: st.loanMultiple, limit: F.money(limitAmt) })}</p><div id="errs"></div>
+    ${field(t('loanAmount', { cur: esc(st.currency) }), `<input id="l-amount" inputmode="decimal" autocomplete="off">`)}
+    ${field(t('loanTerm', { unit: t(st.termUnit).toLowerCase() }), `<input id="l-term" inputmode="numeric" autocomplete="off">`)}
+    ${field(t('loanPurpose'), `<input id="l-purpose" maxlength="120">`)}
+    ${field(t('guarantor'), `<select id="l-g"><option value="">${t('chooseGuarantor')}</option>${gOpts}</select>`, t('guarantorHint', { n: MAX_GUARANTEES }))}
+    <label class="chk"><input type="checkbox" id="l-consent"> ${t('guarantorConsent')}</label>
+    <div id="lp" class="calc"></div>
+    <div class="btnrow"><button class="btn primary big" id="save">${t('sendApplication')}</button><a class="btn" href="#/loans">${t('cancel')}</a></div></section>`);
+  const calc = () => {
+    const p = F.parseMoney($('#l-amount').value, st.decimals), n = parseInt($('#l-term').value, 10);
+    if (!(p > 0) || !(n > 0)) { $('#lp').innerHTML = `<p class="muted">${t('calcHint')}</p>`; return null; }
+    const x = loanTerms(p, n, st);
+    $('#lp').innerHTML = `<dl class="dl">
+      <dt>${t('rateLine')}</dt><dd>${F.percentInput(st.interestBp)}% ${t(st.ratePeriod === 'month' ? 'perMonth' : 'perYear').toLowerCase()}</dd>
+      <dt>${t('interestDeducted')}</dt><dd>${F.money(x.interest)}</dd>
+      <dt>${t('amountReceived')}</dt><dd>${F.money(x.received)}</dd>
+      <dt>${t('instalmentLine')}</dt><dd>${x.last === x.instalment ? t('instalmentEach', { n, amount: F.money(x.instalment), unit: t(st.termUnit).toLowerCase() })
+        : t('instalmentEachLast', { n: n - 1, amount: F.money(x.instalment), last: F.money(x.last) })}</dd>
+      <dt>${t('totalToRepay')}</dt><dd>${F.money(p)}</dd></dl>
+      ${p > limitAmt ? `<p class="warn">${t('overLimit', { limit: F.money(limitAmt) })}</p>` : ''}`;
+    return { p, n, x };
+  };
+  $('#l-amount').oninput = calc; $('#l-term').oninput = calc; calc();
+  $('#save').onclick = () => {
+    const c = calc(), errs = [];
+    if (!c) errs.push(t('errLoanAmountTerm'));
+    else if (c.n > 260) errs.push(t('errLoanAmountTerm'));
+    else if (c.x.interest >= c.p) errs.push(t('errInterestTooHigh'));
+    const gid = $('#l-g').value, g = rows.find(r => r.id === gid);
+    if (!g) errs.push(t('errGuarantor'));
+    else if (!isMember && guarantees(gid) >= MAX_GUARANTEES) errs.push(t('errGuarantorFull', { n: MAX_GUARANTEES }));
+    if (!$('#l-consent').checked) errs.push(t('errGuarantorConsent'));
+    if (showErrs(errs)) return;
+    if (c.p > limitAmt && !confirm(t('overLimitConfirm', { limit: F.money(limitAmt) }))) return;
+    const L = {
+      loanId: newLoanId(), memberId: mid, memberName: me.name, principal: c.p, rateBp: st.interestBp, ratePeriod: st.ratePeriod, termUnit: st.termUnit,
+      term: c.n, interest: c.x.interest, instalment: c.x.instalment, guarantorId: g.id, guarantorName: g.name, guarantorConsent: true,
+      purpose: $('#l-purpose').value.trim(), status: 'applied', repaid: 0, appliedBy: S.email, appliedByName: S.access.name || S.email,
+      appliedAt: serverTimestamp(), version: 1
+    };
+    const b = writeBatch(db);
+    b.set(doc(db, 'loans', L.loanId), L);
+    b.set(doc(db, 'loanLocks', mid), { loanId: L.loanId });
+    b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '' }) } }, { merge: true });
+    addLog(b, 'loanApplied', `${me.name} ${F.money(c.p)}`);
+    commit(b, t('applicationSent'));
+    go('loan/' + L.loanId);
+  };
+}
+
+// ---------- one loan ----------
+async function loanView(id) {
+  if (!id) return go('loans');
+  view(loadingHtml());
+  let L = null;
+  try { const s = await getDoc(doc(db, 'loans', id)); if (s.exists()) L = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  if (!L) return view(`<p class="pad">${t('loanNotFound')}</p>`);
+  const own = S.access.memberId === L.memberId;
+  if (!canReadAll() && !own) return go('home');
+  const st = S.settings, received = L.principal - L.interest;
+  const hasSchedule = !!L.disburseDate;
+  const state = hasSchedule ? loanState({ ...L, start: L.disburseDate }, L.repaid || 0) : null;
+  const info = [[t('memberLabel'), `${L.memberName} (${F.memberNo(L.memberId)})`], [t('statusLabel'), t('ls_' + L.status)],
+    [t('loanAmountShort'), F.money(L.principal)], [t('interestDeducted'), F.money(L.interest)], [t('amountReceived'), F.money(received)],
+    [t('termLabel'), t('termText', { n: L.term, unit: t(L.termUnit) })], [t('guarantor'), L.guarantorName], [t('loanPurpose'), L.purpose || '—'],
+    [t('appliedLine'), `${L.appliedByName}${L.appliedAt ? ', ' + F.fmtDateTime(L.appliedAt.toDate()) : ''}`]];
+  if (L.approvedBy) info.push([L.status === 'rejected' ? t('rejectedBy') : t('approvedBy'), L.approvedBy]);
+  if (L.rejectReason) info.push([t('reason'), L.rejectReason]);
+  if (L.disburseDate) info.push([t('paidOutOn'), F.fmtYMD(L.disburseDate)]);
+  if (state) info.push([t('repaidSoFar'), F.money(state.repaid)], [t('outstanding'), F.money(state.outstanding)]);
+  if (state && L.status === 'active' && state.next) info.push([t('nextDue'), `${F.money(state.next.remaining)} · ${F.fmtYMD(state.next.date)}`]);
+
+  let actions = '';
+  if (L.status === 'applied' && isApprover()) {
+    if (L.appliedBy === S.email) actions = `<p class="muted">${t('cannotApproveOwnLoan')}</p>`;
+    else {
+      const sav = (S.money && S.money.b && S.money.b[L.memberId] && S.money.b[L.memberId].s) || 0, lim = Math.floor(sav * st.loanMultiple);
+      const gCount = guarantees(L.guarantorId);
+      actions = `${L.principal > lim ? `<p class="warn">${t('overLimitApprover', { limit: F.money(lim), savings: F.money(sav) })}</p>` : ''}
+        ${gCount > MAX_GUARANTEES ? `<p class="warn">${t('guarantorOverLimit', { name: esc(L.guarantorName), n: gCount - 1 })}</p>` : ''}
+        <div class="btnrow"><button class="btn primary" id="l-ok">${t('approveLoan')}</button><button class="btn" id="l-no">${t('reject')}</button></div>`;
+    }
+  }
+  if (L.status === 'approved' && canRecord()) {
+    actions = L.approvedBy === S.email ? `<p class="muted">${t('cannotPayOwnApproval')}</p>`
+      : `<h2>${t('payOutTitle')}</h2><div id="errs"></div><p>${t('payOutLine', { amount: F.money(received), name: esc(L.memberName) })}</p>
+        ${field(t('paidFrom'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], 'cash'))}
+        <div id="bankref" hidden>${field(t('bankRef'), `<input id="e-ref" maxlength="60">`)}</div>
+        ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
+        <button class="btn primary big block" id="l-pay">${t('payOutNow')}</button>`;
+  }
+  if (L.status === 'active') {
+    actions = `${canRecord() ? `<a class="btn primary big block" href="#/repayment/${L.memberId}">${t('recordRepayment')}</a>` : ''}
+      ${isAdmin() ? `<div id="wobox"><button class="btn block" id="l-wo">${t('writeOff')}</button></div>` : ''}`;
+  }
+
+  const sched = hasSchedule ? (() => {
+    let cum = 0;
+    return `<h2>${t('scheduleTitle')}</h2><table class="sched"><thead><tr><th>${t('date')}</th><th>${t('amountShort')}</th><th>${t('statusLabel')}</th></tr></thead><tbody>
+      ${schedule({ ...L, start: L.disburseDate }).map(s => {
+        cum += s.amount;
+        const paid = state.repaid >= cum, part = !paid && state.repaid > cum - s.amount;
+        const late = !paid && s.date <= F.addDays(F.today(), -7);
+        const label = paid ? t('sc_paid') : part ? t('sc_part') : late ? t('sc_overdue') : s.date <= F.today() ? t('sc_due') : '';
+        return `<tr class="${late ? 'late' : paid ? 'paid' : ''}"><td>${F.fmtYMD(s.date)}</td><td>${F.money(s.amount)}</td><td>${label}</td></tr>`;
+      }).join('')}</tbody></table>`;
+  })() : '';
+
+  view(`<section class="card"><h1>${t('loanTitle')}</h1><dl class="dl">${info.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+    ${actions}</section>
+    ${sched ? `<section class="card">${sched}</section>` : ''}
+    <section class="card"><h2>${t('loanEntries')}</h2><ul class="list" id="lentries"><li class="empty">${t('loading')}</li></ul></section>`);
+
+  if ($('#l-ok')) $('#l-ok').onclick = () => decideLoan(L, true);
+  if ($('#l-no')) $('#l-no').onclick = () => {
+    const reason = prompt(t('rejectReasonPrompt'));
+    if (reason === null) return;
+    decideLoan(L, false, reason.trim().slice(0, 120));
+  };
+  if ($('#l-pay')) {
+    $$('input[name="acct"]').forEach(x => { x.onchange = () => { $('#bankref').hidden = segVal('acct') !== 'bank'; }; });
+    $('#l-pay').onclick = () => payOut(L);
+  }
+  if ($('#l-wo')) $('#l-wo').onclick = () => {
+    $('#wobox').innerHTML = `<div class="warn">${t('writeOffExplain', { amount: F.money(state.outstanding) })}</div>
+      ${field(t('reason'), `<input id="wo-reason" maxlength="120">`)}<button class="btn primary block" id="wo-go">${t('writeOffSend')}</button>`;
+    $('#wo-go').onclick = () => {
+      const reason = $('#wo-reason').value.trim();
+      if (!reason) return toast(t('errReason'));
+      const e = baseEntry('writeoff', { memberId: L.memberId, memberName: L.memberName, amount: state.outstanding, loanId: L.loanId, account: 'none', date: F.today(), note: reason, status: 'pending' });
+      const b = writeBatch(db);
+      b.set(doc(db, 'entries', e.receiptNo), e);
+      addLog(b, 'entry_writeoff', `${L.memberName} ${F.money(e.amount)}`);
+      commit(b, t('sentForApproval'));
+      S.lastReceipt = { ...e, createdAt: null };
+      go('receipt/' + e.receiptNo);
+    };
+  };
+  // entries for this loan
+  try {
+    const s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', L.memberId), limit(500)));
+    const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).filter(e => e.loanId === id).sort((a, b) => a.date.localeCompare(b.date));
+    const el = $('#lentries');
+    if (el) el.innerHTML = list.length ? list.map(e => entryRow(e, '', false)).join('') : `<li class="empty">${t('noEntries')}</li>`;
+  } catch (e) { const el = $('#lentries'); if (el) el.innerHTML = `<li class="empty">${esc(friendlyError(e))}</li>`; }
+}
+
+function decideLoan(L, approve, reason) {
+  const b = writeBatch(db), status = approve ? 'approved' : 'rejected';
+  const upd = { status, approvedBy: S.email, approvedAt: serverTimestamp() };
+  if (!approve) upd.rejectReason = reason || '';
+  b.update(doc(db, 'loans', L.loanId), upd);
+  b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '', status, approvedBy: S.email }) } }, { merge: true });
+  addLog(b, approve ? 'loanApproved' : 'loanRejected', `${L.memberName} ${F.money(L.principal)}`);
+  commit(b, approve ? t('approvedMsg') : t('rejectedMsg'));
+  go('loans');
+}
+
+function payOut(L) {
+  const account = segVal('acct'), bankRef = account === 'bank' ? $('#e-ref').value.trim() : '';
+  const date = $('#e-date').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > F.today()) return showErrs([t('errDate')]);
+  if (!confirm(t('payOutConfirm', { amount: F.money(L.principal - L.interest), name: L.memberName }))) return;
+  const e = baseEntry('disbursement', { memberId: L.memberId, memberName: L.memberName, amount: L.principal, interest: L.interest, loanId: L.loanId, account, bankRef, date, status: 'approved' });
+  const b = writeBatch(db);
+  lockCurrency(b);
+  b.set(doc(db, 'entries', e.receiptNo), e);
+  applyMoney(b, e, 1);
+  b.update(doc(db, 'loans', L.loanId), { status: 'active', disbursedBy: S.email, disbursedAt: serverTimestamp(), disburseDate: date, lastEntry: e.receiptNo });
+  b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: date, status: 'active' }) } }, { merge: true });
+  addLog(b, 'entry_disbursement', `${e.receiptNo} ${L.memberName} ${F.money(L.principal)}`);
+  commit(b, t('saved'));
+  S.lastReceipt = { ...e, createdAt: null };
+  go('receipt/' + e.receiptNo);
+}
+
+// ---------- record a repayment ----------
+function repayForm(mid) {
+  if (!canRecord()) return go('home');
+  if (!S.loanIndex || !S.money) return view(loadingHtml());
+  const L = activeLoans().find(r => r.memberId === mid);
+  if (!L) return view(`<section class="card"><p>${t('noActiveLoan')}</p><a class="btn block" href="#/loans">${t('navLoans')}</a></section>`);
+  const st = L.st, dec = S.settings.decimals;
+  const pre = Math.min(st.outstanding, st.dueNow > 0 ? st.dueNow : (st.next ? st.next.remaining : st.outstanding));
+  const acct = localStorage.getItem('tb.acct') === 'bank' ? 'bank' : 'cash';
+  view(`<section class="card"><h1>${t('recordRepayment')}</h1>
+    <p class="lead">${esc(L.memberName)} <span class="muted">${F.memberNo(mid)}</span></p>
+    <p class="muted">${t('outstanding')}: ${F.money(st.outstanding)}${st.next ? ' · ' + t('nextDue') + ': ' + F.fmtYMD(st.next.date) : ''}</p>
+    ${st.dueNow > 0 ? `<p class="warn">${t('dueNowLine', { amount: F.money(st.dueNow) })}</p>` : ''}<div id="errs"></div>
+    ${field(t('amountIn', { cur: esc(S.settings.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${F.toInput(pre, dec)}">`, t('payAheadHint'))}
+    ${field(t('paidInto'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], acct))}
+    <div id="bankref"${acct === 'bank' ? '' : ' hidden'}>${field(t('bankRef'), `<input id="e-ref" maxlength="60">`)}</div>
+    ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
+    ${field(t('noteOptional'), `<input id="e-note" maxlength="120">`)}
+    <div class="btnrow"><button class="btn primary big" id="save">${t('save')}</button><a class="btn" href="#/loans">${t('cancel')}</a></div></section>`);
+  $$('input[name="acct"]').forEach(x => { x.onchange = () => { $('#bankref').hidden = segVal('acct') !== 'bank'; }; });
+  $('#save').onclick = () => {
+    const amount = F.parseMoney($('#e-amount').value, dec), errs = [];
+    if (!(amount > 0)) errs.push(t('errAmountPositive'));
+    else if (amount > st.outstanding) errs.push(t('errOverOutstanding', { amount: F.money(st.outstanding) }));
+    const date = $('#e-date').value;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > F.today()) errs.push(t('errDate'));
+    if (showErrs(errs)) return;
+    const account = segVal('acct');
+    localStorage.setItem('tb.acct', account);
+    const e = baseEntry('repayment', { memberId: mid, memberName: L.memberName, amount, loanId: L.loanId, account,
+      bankRef: account === 'bank' ? $('#e-ref').value.trim() : '', date, note: $('#e-note').value.trim(), status: 'approved' });
+    const status = st.outstanding - amount <= 0 ? 'repaid' : 'active';
+    const b = writeBatch(db);
+    lockCurrency(b);
+    b.set(doc(db, 'entries', e.receiptNo), e);
+    applyMoney(b, e, 1);
+    b.update(doc(db, 'loans', L.loanId), { repaid: increment(amount), lastEntry: e.receiptNo, status });
+    if (status === 'repaid') setLoanIdx(b, L.loanId, 'repaid');
+    addLog(b, 'entry_repayment', `${e.receiptNo} ${L.memberName} ${F.money(amount)}`);
+    commit(b, status === 'repaid' ? t('loanCleared') : t('saved'));
+    S.lastReceipt = { ...e, createdAt: null };
+    go('receipt/' + e.receiptNo);
+  };
 }

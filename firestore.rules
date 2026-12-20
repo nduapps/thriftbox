@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// ThriftBox security rules — Phase 2 (adds savings, receipts, approvals, import).
+// ThriftBox security rules — Phase 3 (adds loans).
 // These rules are what really protect the data: the app screens only hide buttons.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -15,6 +15,8 @@ service cloud.firestore {
     function countersPath() { return /databases/$(database)/documents/summary/counters; }
     function moneyPath() { return /databases/$(database)/documents/summary/money; }
     function entryPath(no) { return /databases/$(database)/documents/entries/$(no); }
+    function loanPath(id) { return /databases/$(database)/documents/loans/$(id); }
+    function lockPath(mid) { return /databases/$(database)/documents/loanLocks/$(mid); }
 
     function myAccess() { return get(accessPath(myEmail())).data; }
     function hasAccess() { return signedIn() && exists(accessPath(myEmail())) && myAccess().active == true; }
@@ -164,7 +166,8 @@ service cloud.firestore {
       allow delete: if false;
     }
     match /summary/memberIndex {
-      allow read: if canReadAll();
+      // Members can read names too, so they can choose a guarantor.
+      allow read: if hasAccess();
       allow create: if isFirstSetup() && request.resource.data.m == {};
       allow update: if canRecord() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['m']);
       allow delete: if false;
@@ -174,9 +177,9 @@ service cloud.firestore {
     function validEntry(no) {
       let d = request.resource.data;
       return d.keys().hasOnly(['receiptNo', 'type', 'category', 'origType', 'memberId', 'memberName', 'amount', 'account', 'bankRef',
-                               'date', 'year', 'note', 'status', 'reverses', 'createdBy', 'createdByName', 'createdAt'])
+                               'date', 'year', 'note', 'status', 'reverses', 'loanId', 'interest', 'createdBy', 'createdByName', 'createdAt'])
         && d.receiptNo == no && no.matches('^TB-[A-Z0-9]{4}-[0-9]{5,}$')
-        && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash']
+        && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash', 'disbursement', 'repayment', 'writeoff']
         && d.amount is int && d.amount > 0
         && d.account in ['cash', 'bank', 'none']
         && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
@@ -189,7 +192,8 @@ service cloud.firestore {
     function reversalOk() {
       let d = request.resource.data;
       let o = get(entryPath(d.reverses)).data;
-      return d.reverses is string && o.status == 'approved' && o.type != 'reversal'
+      return d.reverses is string && o.status == 'approved' && !(o.type in ['reversal', 'writeoff'])
+        && d.get('loanId', null) == o.get('loanId', null)
         && o.get('reversedBy', null) == null
         && d.origType == o.type && d.amount == o.amount
         && d.memberId == o.memberId && d.account == o.account;
@@ -200,8 +204,21 @@ service cloud.firestore {
                 && d.memberId is string && d.account != 'none' && moneyTied(no))
         || (d.type == 'withdrawal' && canRecord() && d.status == 'pending' && d.memberId is string && d.account != 'none')
         || (d.type == 'reversal' && canRecord() && d.status == 'pending' && reversalOk())
-        || (d.type in ['opening', 'openingCash'] && isAdmin() && d.status == 'approved');
+        || (d.type in ['opening', 'openingCash'] && isAdmin() && d.status == 'approved')
+        || (d.type == 'disbursement' && canRecord() && d.status == 'approved' && moneyTied(no) && loanTied(no)
+            && d.amount == get(loanPath(d.loanId)).data.principal
+            && d.interest == get(loanPath(d.loanId)).data.interest
+            && d.memberId == get(loanPath(d.loanId)).data.memberId && d.account != 'none')
+        || (d.type == 'repayment' && canRecord() && d.status == 'approved' && moneyTied(no) && loanTied(no)
+            && d.memberId == get(loanPath(d.loanId)).data.memberId && d.account != 'none')
+        || (d.type == 'writeoff' && isAdmin() && d.status == 'pending' && d.account == 'none'
+            && get(loanPath(d.loanId)).data.status == 'active'
+            && d.memberId == get(loanPath(d.loanId)).data.memberId
+            && d.amount == get(loanPath(d.loanId)).data.principal - get(loanPath(d.loanId)).data.repaid);
     }
+    // A loan entry must update its loan in the same step.
+    function loanTied(no) { return request.resource.data.loanId is string && getAfter(loanPath(request.resource.data.loanId)).data.lastEntry == no; }
+    function isLoanLinked(e) { return e.type == 'writeoff' || (e.type == 'reversal' && e.get('origType', '') in ['repayment', 'disbursement']); }
     match /entries/{no} {
       allow read: if canReadAll()
         || (hasAccess() && myAccess().memberId != null && resource.data.memberId == myAccess().memberId);
@@ -217,7 +234,9 @@ service cloud.firestore {
         && (request.resource.data.status == 'rejected'
             || (moneyTied(no)
                 && (resource.data.type != 'reversal'
-                    || getAfter(entryPath(resource.data.reverses)).data.get('reversedBy', '') == no)));
+                    || getAfter(entryPath(resource.data.reverses)).data.get('reversedBy', '') == no)
+                && (!isLoanLinked(resource.data)
+                    || getAfter(loanPath(resource.data.loanId)).data.lastEntry == no)));
       // Mark the original entry as reversed, together with approving its reversal.
       allow update: if isApprover()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reversedBy'])
@@ -239,6 +258,115 @@ service cloud.firestore {
     match /summary/money {
       allow read: if canReadAll();
       allow create, update: if (canRecord() || isApprover()) && moneyChangeOk();
+      allow delete: if false;
+    }
+
+    // ---------- loans ----------
+    function interestFor(d) {
+      let num = (d.ratePeriod == 'month' && d.termUnit == 'weeks') ? 12 : 1;
+      let den = d.ratePeriod == 'year' ? (d.termUnit == 'weeks' ? 52 : 12) : (d.termUnit == 'weeks' ? 52 : 1);
+      return d.principal * d.rateBp * d.term * num / (10000.0 * den);
+    }
+    function validLoanApp(id) {
+      let d = request.resource.data;
+      let s = getAfter(settingsPath()).data;
+      return d.keys().hasOnly(['loanId', 'memberId', 'memberName', 'principal', 'rateBp', 'ratePeriod', 'termUnit', 'term', 'interest',
+                               'instalment', 'guarantorId', 'guarantorName', 'guarantorConsent', 'purpose', 'status', 'repaid',
+                               'appliedBy', 'appliedByName', 'appliedAt', 'version'])
+        && d.loanId == id && id.matches('^L[A-Z0-9]{4}[0-9]{5,}$')
+        && d.memberId is string
+        && d.principal is int && d.principal > 0
+        && d.term is int && d.term >= 1 && d.term <= 260
+        && d.rateBp == s.interestBp && d.ratePeriod == s.ratePeriod && d.termUnit == s.termUnit
+        && d.interest is int && d.interest >= 0 && d.interest < d.principal
+        && math.abs(d.interest - interestFor(d)) <= 1
+        && d.instalment == math.floor(d.principal / d.term)
+        && d.guarantorId is string && d.guarantorId != d.memberId && d.guarantorConsent == true
+        && d.status == 'applied' && d.repaid == 0
+        && d.appliedBy == myEmail() && d.appliedAt == request.time
+        // only one loan at a time: the member's lock must point at this new loan
+        && getAfter(lockPath(d.memberId)).data.loanId == id;
+    }
+    function changed(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function newEntry(no) { return no is string && existsAfter(entryPath(no)) && !exists(entryPath(no)); }
+    function approvedNow(no) { return no is string && get(entryPath(no)).data.status == 'pending' && getAfter(entryPath(no)).data.status == 'approved'; }
+
+    match /loans/{id} {
+      allow read: if canReadAll()
+        || (hasAccess() && myAccess().memberId != null && resource.data.memberId == myAccess().memberId);
+      allow create: if (canRecord() || isMyMember(request.resource.data.memberId)) && validLoanApp(id);
+      // approve or reject an application (not by the person who entered it)
+      allow update: if isApprover() && resource.data.status == 'applied'
+        && resource.data.appliedBy != myEmail()
+        && changed(['status', 'approvedBy', 'approvedAt', 'rejectReason'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.approvedBy == myEmail()
+        && request.resource.data.approvedAt == request.time;
+      // pay out (not by the person who approved it)
+      allow update: if canRecord() && resource.data.status == 'approved'
+        && resource.data.approvedBy != myEmail()
+        && changed(['status', 'disbursedBy', 'disbursedAt', 'disburseDate', 'lastEntry'])
+        && request.resource.data.status == 'active'
+        && request.resource.data.disbursedBy == myEmail()
+        && request.resource.data.disbursedAt == request.time
+        && newEntry(request.resource.data.lastEntry)
+        && getAfter(entryPath(request.resource.data.lastEntry)).data.type == 'disbursement'
+        && getAfter(entryPath(request.resource.data.lastEntry)).data.loanId == id;
+      // a repayment
+      allow update: if canRecord() && resource.data.status == 'active'
+        && changed(['repaid', 'lastEntry', 'status'])
+        && newEntry(request.resource.data.lastEntry)
+        && getAfter(entryPath(request.resource.data.lastEntry)).data.type == 'repayment'
+        && getAfter(entryPath(request.resource.data.lastEntry)).data.loanId == id
+        && request.resource.data.repaid == resource.data.repaid + getAfter(entryPath(request.resource.data.lastEntry)).data.amount
+        && request.resource.data.repaid <= resource.data.principal
+        && request.resource.data.status == (request.resource.data.repaid >= resource.data.principal ? 'repaid' : 'active');
+      // approved write-off, or approved reversal of a repayment or pay-out
+      allow update: if isApprover()
+        && changed(['repaid', 'lastEntry', 'status'])
+        && approvedNow(request.resource.data.lastEntry)
+        && getAfter(entryPath(request.resource.data.lastEntry)).data.loanId == id
+        && (
+          (getAfter(entryPath(request.resource.data.lastEntry)).data.type == 'writeoff'
+            && resource.data.status == 'active' && request.resource.data.status == 'writtenOff'
+            && request.resource.data.repaid == resource.data.repaid)
+          || (getAfter(entryPath(request.resource.data.lastEntry)).data.type == 'reversal'
+            && getAfter(entryPath(request.resource.data.lastEntry)).data.origType == 'repayment'
+            && resource.data.status in ['active', 'repaid'] && request.resource.data.status == 'active'
+            && request.resource.data.repaid == resource.data.repaid - getAfter(entryPath(request.resource.data.lastEntry)).data.amount)
+          || (getAfter(entryPath(request.resource.data.lastEntry)).data.type == 'reversal'
+            && getAfter(entryPath(request.resource.data.lastEntry)).data.origType == 'disbursement'
+            && resource.data.status == 'active' && resource.data.repaid == 0
+            && request.resource.data.status == 'cancelled' && request.resource.data.repaid == 0)
+        );
+      allow delete: if false;
+    }
+
+    // One open loan per member: this lock can only move to a new loan once the old one is closed.
+    match /loanLocks/{mid} {
+      allow read: if canReadAll() || isMyMember(mid);
+      allow create, update: if (canRecord() || isMyMember(mid))
+        && request.resource.data.keys().hasOnly(['loanId'])
+        && existsAfter(loanPath(request.resource.data.loanId))
+        && !exists(loanPath(request.resource.data.loanId))
+        && getAfter(loanPath(request.resource.data.loanId)).data.memberId == mid
+        && (resource == null || get(loanPath(resource.data.loanId)).data.status in ['rejected', 'repaid', 'writtenOff', 'cancelled']);
+      allow delete: if false;
+    }
+
+    // Loan list summary (one read for all loans). A member applying may add only their own new loan.
+    function memberLoanIdxOk() {
+      let lid = getAfter(lockPath(myAccess().memberId)).data.loanId;
+      return request.resource.data.keys().hasOnly(['l'])
+        && !exists(loanPath(lid)) && existsAfter(loanPath(lid))
+        && (resource == null
+            ? request.resource.data.l.keys().hasOnly([lid])
+            : request.resource.data.l.diff(resource.data.get('l', {})).affectedKeys().hasOnly([lid]));
+    }
+    match /summary/loanIndex {
+      allow read: if canReadAll();
+      allow create, update: if (canRecord() || isApprover()) && request.resource.data.keys().hasOnly(['l']);
+      allow create, update: if hasAccess() && myAccess().memberId != null && memberLoanIdxOk();
       allow delete: if false;
     }
 
