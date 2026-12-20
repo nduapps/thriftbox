@@ -1,0 +1,94 @@
+THRIFTBOX PHASE 1: TEST STEPS ON YOUR PHONE
+==========================================
+
+You need: your phone (the Admin), and a second Google account on a second
+phone (a family member's phone is fine). Tick each step as you go. If any
+step does not behave as described, tell me the step number and what you saw.
+
+
+A. SETUP AND SIGN-IN (Admin phone)
+
+1. Open the app and sign in. You see "Set up your society".
+2. Change Country to Ghana. Check that Currency becomes GHS, the symbol
+   GH₵ and the phone code +233. Change it back to Nigeria: NGN, ₦, +234,
+   Africa/Lagos.
+3. Fill in the society name and your name. Enter 5000 as the regular contribution,
+   choose Monthly and the 1st, an interest rate of 5 per month, and a loan limit of 2.
+   Tap "Create society and make me Admin".
+4. You see the Home screen with 6 boxes. The society name is at the top and
+   the badge says "Synced".
+5. Tap More > Society settings. Check that your values were saved and the
+   contribution shows as 5000.00. Tap Cancel.
+
+
+B. MEMBERS (Admin phone, with internet)
+
+6. Tap Members > Add member. Enter a name, a phone number starting with 0
+   (for example 08031234567) and the date joined. Leave the amount empty.
+   Tick the agreement box. Tap Save.
+7. You see "Member added as M0001". The phone shows as +2348031234567, and the
+   regular contribution says "Society amount (₦5,000.00)".
+8. Add two more members. Use the second person's Google email for one of them,
+   and leave "Let this member sign in" ticked.
+9. Go to Members and type part of a name in the search box. The list filters
+   as you type.
+10. Open a member, tap Edit, change the status to Inactive and save. They
+    disappear from the list until you tick "Show inactive members".
+11. Home: the Members box counts active members only.
+
+
+C. WORKING OFFLINE (Admin phone)
+
+12. Turn on aeroplane mode. The badge changes to "Offline".
+13. Close the app completely and open it again from the home-screen icon.
+    It still opens and shows your members.
+14. Edit a member's phone number and save. It saves straight away.
+15. Try "Add member". You see a message that adding a new member needs
+    internet. (This is on purpose, so two phones never give out the same ID.)
+16. Turn aeroplane mode off. The badge shows "Syncing", then "Synced".
+17. On a laptop, open Firebase > Firestore Database > Data > memberContacts
+    and check that the new phone number arrived.
+
+
+D. ROLES AND ACCESS (two phones)
+
+18. Second phone: open your app's address and sign in with a Google account
+    that is NOT linked to a member. You see "Waiting for access". Enter a
+    name and tap "Ask for access".
+19. Admin phone: More > Access requests. The request is there. Tap
+    "Give access", choose the role Viewer and tap Save.
+20. Second phone: within a few seconds, without doing anything, the app opens.
+    Check that:
+    - Members shows the list, but there is no "Add member" button.
+    - Opening a member shows NO phone, email or next-of-kin details.
+    - More shows the Activity log, but no Society settings.
+21. Admin phone: More > People and access > open that person > change the role
+    to Treasurer > Save. On the second phone, "Add member" appears and
+    contact details now show.
+22. Change the role to Member and link them to a member record. The second
+    phone now shows only that member's own details, with just Home and More
+    at the bottom.
+23. Untick "Has access" and save. The second phone goes back to
+    "Waiting for access".
+24. Sign the second phone in with the email you used in step 8. It opens
+    straight away as that member, showing only their own details.
+
+
+E. ADMIN SAFETY
+
+25. More > People and access > give another person the Admin role. Then try to
+    make a third person Admin. You see "There are already 2 Admins".
+26. Open your own entry and change your role to Chairman. You are asked to
+    confirm. (Tap Cancel unless you really want to hand over.)
+27. More > Activity log: every action above is listed with who did it and when.
+    There is no way to edit or delete entries.
+
+
+F. SHARED-PHONE SIGN-OUT
+
+28. On the second phone, More > Sign out. Sign in again with a different
+    account that has no access. You must not see any of the society's records.
+
+
+When everything works, tell me "Phase 1 passed" (or list the step numbers
+that failed), and I will start Phase 2: savings and receipts.

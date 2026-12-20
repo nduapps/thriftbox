@@ -1,0 +1,190 @@
+THRIFTBOX SETUP GUIDE (PHASE 1)
+===============================
+
+You will do this once, on a laptop. It takes about 30 to 45 minutes.
+Use the Gmail account you keep for your web apps for both Firebase and
+GitHub sign-in where asked.
+
+Before you start: unzip thriftbox-phase1.zip. You will get a folder called
+"thriftbox" with these inside: index.html, sw.js, manifest.webmanifest,
+firestore.rules, this guide, the test steps, and three folders (css, js, icons).
+
+
+PART A: CREATE THE FIREBASE PROJECT
+-----------------------------------
+
+Step 1. Open https://console.firebase.google.com and sign in.
+
+Step 2. Click "Create a project" (it may say "Add project" or
+"Get started with a Firebase project").
+   - Project name: type something like  thriftbox-hope  (use your society's name).
+   - Tick the box to accept the terms if asked, then click "Continue".
+   - When asked about Google Analytics, switch it OFF. It is not needed.
+   - Click "Create project". Wait, then click "Continue".
+   - If it asks about Gemini or AI features, you can skip them.
+
+Step 3. Add a web app to the project.
+   - On the project's main page, find the row of round icons under
+     "Get started by adding Firebase to your app". Click the one that looks
+     like  </>  (that means "Web").
+   - App nickname: type  ThriftBox
+   - Do NOT tick "Also set up Firebase Hosting".
+   - Click "Register app".
+   - You will now see a box of code with a part that looks like this:
+
+        const firebaseConfig = {
+          apiKey: "AIza....",
+          authDomain: "thriftbox-hope.firebaseapp.com",
+          projectId: "thriftbox-hope",
+          storageBucket: "thriftbox-hope.firebasestorage.app",
+          messagingSenderId: "1234567890",
+          appId: "1:1234567890:web:abc123"
+        };
+
+   - Keep this page open. You need these six values in Part B.
+     (If you close it by mistake: click the gear icon next to
+     "Project Overview" > "Project settings", scroll down to "Your apps",
+     and choose "Config".)
+   - Click "Continue to console".
+
+Step 4. Turn on Google sign-in.
+   - In the left menu, click "Build", then "Authentication".
+     (If you cannot see the menu, click the three lines at the top left.)
+   - Click "Get started".
+   - Click the "Sign-in method" tab, then click "Google".
+   - Switch "Enable" on.
+   - "Support email for project": choose your Gmail address.
+   - Click "Save".
+
+Step 5. Create the database.
+   - In the left menu, click "Build", then "Firestore Database".
+   - Click "Create database".
+   - If it asks for an edition, choose "Standard".
+   - Location: choose one close to your members. For Nigeria, a good choice is
+     "europe-west2 (London)", or "africa-south1 (Johannesburg)" if it is offered.
+     IMPORTANT: the location can never be changed later.
+   - Click "Next". Choose "Start in production mode". Click "Create".
+
+Step 6. Add the security rules.
+   - Still in Firestore Database, click the "Rules" tab at the top.
+   - Click inside the big text box. Press Ctrl+A to select everything,
+     then press Delete.
+   - On your laptop, open the file  firestore.rules  from the thriftbox folder
+     with Notepad (right-click the file > "Open with" > "Notepad").
+   - Press Ctrl+A, then Ctrl+C to copy everything.
+   - Go back to Firebase, click in the empty box, press Ctrl+V to paste.
+   - Click "Publish".
+   - If a red error message appears instead, copy its exact words and send
+     them to me. Do not carry on until the rules publish without errors.
+
+
+PART B: PUT YOUR FIREBASE VALUES INTO THE APP
+---------------------------------------------
+
+Step 7. In the thriftbox folder, open the  js  folder. Right-click
+firebase-config.js > "Open with" > "Notepad".
+
+Step 8. You will see six lines with PASTE-HERE. Replace each PASTE-HERE with the
+matching value from Step 3. Keep the quotation marks. For example:
+
+        apiKey: "PASTE-HERE",
+   becomes
+        apiKey: "AIzaSyB1234abcd...",
+
+   Do this for apiKey, authDomain, projectId, storageBucket,
+   messagingSenderId and appId.
+
+Step 9. Click File > Save, then close Notepad.
+
+   Note: these values are not passwords. It is safe for them to be public.
+   Your data is protected by the security rules from Step 6.
+
+
+PART C: PUT THE APP ON GITHUB PAGES (FREE HOSTING)
+--------------------------------------------------
+
+Step 10. Open https://github.com and sign in.
+
+Step 11. Create a place for the files (a "repository").
+   - Click the "+" at the top right, then "New repository".
+   - Repository name: type  thriftbox
+   - Choose "Public". (Free GitHub Pages needs a public repository. Your
+     society's data is NOT stored here: only the app's files are. The data
+     lives safely in Firebase.)
+   - Leave everything else as it is. Click "Create repository".
+
+Step 12. Upload the files.
+   - On the new, empty repository page, click the link that says
+     "uploading an existing file".
+   - Open the thriftbox folder on your laptop. Select EVERYTHING INSIDE it
+     (press Ctrl+A inside the folder): the files and the css, js and icons
+     folders. Do not drag the thriftbox folder itself.
+   - Drag them into the GitHub page where it says "Drag files here".
+     Use Chrome or Edge, so the folders upload with their contents.
+   - Wait until every file is listed. You should see the folders
+     css, icons and js, plus index.html, sw.js and the others.
+   - Scroll down and click the green "Commit changes" button.
+
+Step 13. Switch on GitHub Pages.
+   - In your repository, click "Settings" (top menu, gear icon).
+   - In the left menu, click "Pages".
+   - Under "Build and deployment", Source: choose "Deploy from a branch".
+   - Branch: choose "main", and the folder "/ (root)". Click "Save".
+   - Wait 1 to 3 minutes, then refresh the page. At the top it will say
+     "Your site is live at https://YOUR-USERNAME.github.io/thriftbox/".
+     Write this address down. This is your app's address.
+
+
+PART D: ALLOW SIGN-IN FROM YOUR NEW ADDRESS
+-------------------------------------------
+
+Step 14. Go back to Firebase > "Build" > "Authentication".
+   - Click the "Settings" tab, then "Authorised domains" on the left.
+   - Click "Add domain".
+   - Type only  YOUR-USERNAME.github.io   (no https://, and no /thriftbox).
+   - Click "Add".
+
+
+PART E: OPEN THE APP ON YOUR PHONE
+----------------------------------
+
+Step 15. On your Android phone, open Chrome and go to your app's address
+from Step 13.
+
+Step 16. Tap "Sign in with Google" and choose your account. As the first person,
+you will see "Set up your society". Fill it in and tap
+"Create society and make me Admin".
+
+Step 17. Install it on the home screen: tap Chrome's three-dot menu (top right)
+> "Add to Home screen" or "Install app" > "Install". From now on, open
+ThriftBox from its icon.
+
+Now follow TEST-STEPS-PHASE1.txt.
+
+
+HOW TO UPLOAD A NEW VERSION LATER
+---------------------------------
+When I send you updated files (for example in Phase 2):
+   1. Open your repository on GitHub and click "Add file" > "Upload files".
+   2. Drag in the new files and folders the same way as Step 12. Files with the
+      same name are replaced.
+   3. Click "Commit changes".
+   4. If I send new security rules, paste them in as in Step 6.
+   5. Do NOT upload my firebase-config.js over yours. Your copy has your values.
+      (I will remind you each time.)
+   Phones get the new version the next time the app is closed and reopened,
+   sometimes on the second reopening.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+- "Setup is not finished" on the screen: firebase-config.js still has
+  PASTE-HERE in it, or the old file was uploaded. Repeat Steps 7 to 9 and
+  upload that file again.
+- Sign-in pop-up closes with an error mentioning "unauthorized-domain":
+  repeat Step 14 and check the spelling.
+- "Not saved: you are not allowed to do this": the rules were not published,
+  or that person's role does not allow it. Repeat Step 6.
+- A page on GitHub shows "404": wait a few more minutes after Step 13, and
+  check that index.html is at the top level of the repository, not inside a
+  thriftbox folder.

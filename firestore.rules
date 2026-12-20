@@ -1,0 +1,180 @@
+rules_version = '2';
+
+// ThriftBox security rules — Phase 1 (setup, sign-in, roles, members).
+// These rules are what really protect the data: the app screens only hide buttons.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- who is asking ----------
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function myEmail() { return request.auth.token.email.lower(); }
+    function logPath(id) { return /databases/$(database)/documents/log/$(id); }
+    function memberPath(id) { return /databases/$(database)/documents/members/$(id); }
+    function accessPath(e) { return /databases/$(database)/documents/access/$(e); }
+    function settingsPath() { return /databases/$(database)/documents/society/settings; }
+    function countersPath() { return /databases/$(database)/documents/summary/counters; }
+
+    function myAccess() { return get(accessPath(myEmail())).data; }
+    function hasAccess() { return signedIn() && exists(accessPath(myEmail())) && myAccess().active == true; }
+    function role() { return myAccess().role; }
+    function isAdmin() { return hasAccess() && role() == 'admin'; }
+    function isStaff() { return hasAccess() && role() in ['admin', 'chairman', 'treasurer']; }
+    function canRecord() { return hasAccess() && role() in ['admin', 'treasurer']; }
+    function canReadAll() { return hasAccess() && role() in ['admin', 'chairman', 'treasurer', 'viewer']; }
+    function isMyMember(id) { return hasAccess() && myAccess().memberId == id; }
+
+    // The very first sign-in: settings do not exist yet and this person is claiming Admin.
+    function isFirstSetup() {
+      return signedIn() && !exists(settingsPath())
+        && getAfter(settingsPath()).data.firstAdminEmail == myEmail();
+    }
+
+    // Every change must be written together with an activity-log entry by the same person.
+    function logged() {
+      let id = request.resource.data.logId;
+      return id is string
+        && existsAfter(logPath(id))
+        && getAfter(logPath(id)).data.by == myEmail()
+        // an old log entry cannot be reused
+        && (resource == null || id != resource.data.get('logId', ''));
+    }
+
+    function unchanged(keys) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny(keys); }
+
+    // ---------- society settings ----------
+    function adminsOk() {
+      let a = request.resource.data.adminEmails;
+      return a is list && a.size() >= 1 && a.size() <= 2
+        && getAfter(accessPath(a[0])).data.role == 'admin' && getAfter(accessPath(a[0])).data.active == true
+        && (a.size() < 2 || (getAfter(accessPath(a[1])).data.role == 'admin' && getAfter(accessPath(a[1])).data.active == true));
+    }
+
+    match /society/settings {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.firstAdminEmail == myEmail()
+        && request.resource.data.adminEmails == [myEmail()]
+        && request.resource.data.currencyLocked == false
+        && request.resource.data.version == 1
+        && getAfter(accessPath(myEmail())).data.role == 'admin'
+        && logged();
+      allow update: if isAdmin()
+        && request.resource.data.version == resource.data.version + 1
+        && unchanged(['firstAdminEmail', 'createdAt'])
+        // once money has been recorded the currency is locked for the year
+        && (resource.data.currencyLocked == false || unchanged(['currency', 'currencySymbol', 'decimals', 'country', 'currencyLocked']))
+        && adminsOk()
+        && logged();
+      allow delete: if false;
+    }
+
+    // ---------- who has access (keyed by Google email) ----------
+    function validAccess(e) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['email', 'name', 'role', 'memberId', 'active', 'logId', 'updatedAt'])
+        && d.email == e
+        && d.role in ['admin', 'chairman', 'treasurer', 'viewer', 'member']
+        && d.active is bool
+        && (d.memberId == null || d.memberId is string)
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 80;
+    }
+    // A person is an active Admin exactly when they are on the settings Admin list.
+    function adminListMatches(e) {
+      return ((request.resource.data.role == 'admin' && request.resource.data.active == true)
+              == (e in getAfter(settingsPath()).data.adminEmails));
+    }
+
+    match /access/{email} {
+      allow read: if signedIn() && (email == myEmail() || isAdmin());
+      allow create: if isFirstSetup() && email == myEmail()
+        && request.resource.data.role == 'admin' && request.resource.data.active == true;
+      allow create, update: if isAdmin() && validAccess(email) && adminListMatches(email) && logged();
+      allow delete: if false;
+    }
+
+    // ---------- access requests from people not yet let in ----------
+    function validRequest(email) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['name', 'email', 'at', 'handled'])
+        && d.email == email && d.at == request.time && d.handled == false
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 80;
+    }
+    match /requests/{email} {
+      allow read: if isAdmin() || (signedIn() && email == myEmail());
+      allow create, update: if signedIn() && email == myEmail() && validRequest(email);
+      allow update: if isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['handled']);
+      allow delete: if false;
+    }
+
+    // ---------- members ----------
+    function validMember() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['no', 'name', 'status', 'joinDate', 'regularAmount', 'version', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'logId'])
+        && d.no is int
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+        && d.status in ['active', 'inactive']
+        && d.joinDate is string && d.joinDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && (d.regularAmount == null || (d.regularAmount is int && d.regularAmount >= 0));
+    }
+    match /members/{id} {
+      allow read: if canReadAll() || isMyMember(id);
+      // New members get the next number from the counter, so IDs never repeat.
+      allow create: if canRecord() && validMember()
+        && id == 'M' + string(request.resource.data.no)
+        && request.resource.data.no == get(countersPath()).data.memberSeq + 1
+        && getAfter(countersPath()).data.memberSeq == request.resource.data.no
+        && request.resource.data.version == 1
+        && request.resource.data.createdBy == myEmail()
+        && logged();
+      // Every edit must raise the version by one, so stale offline edits are refused.
+      allow update: if canRecord() && validMember()
+        && request.resource.data.no == resource.data.no
+        && request.resource.data.version == resource.data.version + 1
+        && unchanged(['createdAt', 'createdBy'])
+        && logged();
+      allow delete: if false;
+    }
+
+    // Contact details are kept apart so Viewers cannot see them.
+    function phoneOk(p) { return p == '' || (p is string && p.matches('^[+][0-9]{7,15}$')); }
+    match /memberContacts/{id} {
+      allow read: if isStaff() || isMyMember(id);
+      allow create, update: if canRecord()
+        && existsAfter(memberPath(id))
+        && request.resource.data.keys().hasOnly(['email', 'phone', 'nokName', 'nokPhone', 'consent', 'updatedAt'])
+        && request.resource.data.consent == true
+        && phoneOk(request.resource.data.phone) && phoneOk(request.resource.data.nokPhone);
+      allow delete: if false;
+    }
+
+    // ---------- summary documents ----------
+    match /summary/counters {
+      allow read: if canReadAll();
+      allow create: if isFirstSetup() && request.resource.data.memberSeq == 0;
+      allow update: if canRecord()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberSeq'])
+        && request.resource.data.memberSeq == resource.data.memberSeq + 1
+        && existsAfter(memberPath('M' + string(request.resource.data.memberSeq)));
+      allow delete: if false;
+    }
+    match /summary/memberIndex {
+      allow read: if canReadAll();
+      allow create: if isFirstSetup() && request.resource.data.m == {};
+      allow update: if canRecord() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['m']);
+      allow delete: if false;
+    }
+
+    // ---------- activity log: add only, never change or remove ----------
+    match /log/{id} {
+      allow read: if hasAccess() && role() in ['admin', 'chairman', 'viewer'];
+      allow create: if (hasAccess() || isFirstSetup())
+        && request.resource.data.keys().hasOnly(['action', 'detail', 'by', 'at'])
+        && request.resource.data.by == myEmail()
+        && request.resource.data.at == request.time
+        && request.resource.data.action is string;
+      allow update, delete: if false;
+    }
+
+    // Anything not listed above is refused.
+  }
+}
