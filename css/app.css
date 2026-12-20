@@ -160,6 +160,11 @@ input[disabled], select[disabled], input[readonly] { background: #eceeed; color:
 .rhead p { margin: 2px 0; }
 .tag.okt { background: var(--ok-bg); color: var(--ok); }
 
+/* Phase 5 */
+textarea { width: 100%; padding: 10px 12px; font: inherit; line-height: 1.5; border: 2px solid #8a948f; border-radius: 10px; resize: vertical; }
+textarea:focus { outline: 3px solid #9fd3b6; border-color: var(--green); }
+.notes { white-space: pre-wrap; line-height: 1.55; }
+
 @media print {
   .noprint { display: none !important; }
   .report { padding: 0; }

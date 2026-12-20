@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// ThriftBox security rules — Phase 4 (adds cashbook entries and month-end checks).
+// ThriftBox security rules — Phase 5 (adds year-end, closed years, dividends, notes, conflicts, restore).
 // These rules are what really protect the data: the app screens only hide buttons.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -44,6 +44,20 @@ service cloud.firestore {
         && (resource == null || id != resource.data.get('logId', ''));
     }
 
+    function curYear() { return get(settingsPath()).data.currentYear; }
+    function closingYear() { return getAfter(settingsPath()).data.currentYear == curYear() + 1; }
+
+    // Restore: only into an empty project, only by an Admin named in the backup, and only
+    // until the restore finishes (the last step writes the settings back without the flag).
+    function restoreMode() {
+      return signedIn() && exists(settingsPath())
+        && get(settingsPath()).data.get('restoring', false) == true
+        && get(settingsPath()).data.get('restoreBy', '') == myEmail();
+    }
+    match /{document=**} {
+      allow write: if restoreMode();
+    }
+
     function unchanged(keys) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny(keys); }
 
     // ---------- society settings ----------
@@ -63,11 +77,24 @@ service cloud.firestore {
         && request.resource.data.version == 1
         && getAfter(accessPath(myEmail())).data.role == 'admin'
         && logged();
+      // start of a restore into an empty project
+      allow create: if signedIn()
+        && request.resource.data.get('restoring', false) == true
+        && request.resource.data.restoreBy == myEmail()
+        && myEmail() in request.resource.data.adminEmails;
       allow update: if isAdmin()
+        && request.resource.data.get('restoring', false) == false
         && request.resource.data.version == resource.data.version + 1
         && unchanged(['firstAdminEmail', 'createdAt'])
         // once money has been recorded the currency is locked for the year
-        && (resource.data.currencyLocked == false || unchanged(['currency', 'currencySymbol', 'decimals', 'country', 'currencyLocked']))
+        // the currency may change before the first money entry, or when a new year is opened
+        && (resource.data.currencyLocked == false
+            || unchanged(['currency', 'currencySymbol', 'decimals', 'country', 'currencyLocked'])
+            || request.resource.data.currentYear == resource.data.currentYear + 1)
+        // a new year is opened only together with saving the closed year
+        && (unchanged(['currentYear'])
+            || (request.resource.data.currentYear == resource.data.currentYear + 1
+                && existsAfter(/databases/$(database)/documents/years/$(string(resource.data.currentYear)))))
         && adminsOk()
         && logged();
       // The first money entry locks the currency for the year.
@@ -97,6 +124,10 @@ service cloud.firestore {
       allow read: if signedIn() && (email == myEmail() || isAdmin());
       allow create: if isFirstSetup() && email == myEmail()
         && request.resource.data.role == 'admin' && request.resource.data.active == true;
+      allow create: if signedIn() && email == myEmail() && !exists(settingsPath())
+        && getAfter(settingsPath()).data.get('restoring', false) == true
+        && getAfter(settingsPath()).data.restoreBy == myEmail()
+        && request.resource.data.role == 'admin';
       allow create, update: if isAdmin() && validAccess(email) && adminListMatches(email) && logged();
       allow delete: if false;
     }
@@ -180,7 +211,7 @@ service cloud.firestore {
                                'date', 'year', 'note', 'status', 'reverses', 'loanId', 'interest', 'createdBy', 'createdByName', 'createdAt'])
         && d.receiptNo == no && no.matches('^TB-[A-Z0-9]{4}-[0-9]{5,}$')
         && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash', 'disbursement', 'repayment', 'writeoff',
-                      'income', 'expense', 'transfer']
+                      'income', 'expense', 'transfer', 'dividend']
         && (d.category == null || (d.category is string && d.category.size() <= 60))
         && d.amount is int && d.amount > 0
         && d.account in ['cash', 'bank', 'none']
@@ -194,7 +225,8 @@ service cloud.firestore {
     function reversalOk() {
       let d = request.resource.data;
       let o = get(entryPath(d.reverses)).data;
-      return d.reverses is string && o.status == 'approved' && !(o.type in ['reversal', 'writeoff'])
+      return d.reverses is string && o.status == 'approved' && !(o.type in ['reversal', 'writeoff', 'dividend'])
+        && o.year == getAfter(settingsPath()).data.currentYear
         && d.get('loanId', null) == o.get('loanId', null)
         && o.get('reversedBy', null) == null
         && d.origType == o.type && d.amount == o.amount
@@ -219,6 +251,9 @@ service cloud.firestore {
             && (d.status == 'pending'
                 || (d.status == 'approved' && getAfter(settingsPath()).data.expenseLimit > 0
                     && d.amount <= getAfter(settingsPath()).data.expenseLimit && moneyTied(no))))
+        // dividends: worked out and approved by the Admin, added to savings
+        || (d.type == 'dividend' && isAdmin() && d.status == 'approved' && d.account == 'none'
+            && d.memberId is string && d.category == 'savings')
         || (d.type == 'writeoff' && isAdmin() && d.status == 'pending' && d.account == 'none'
             && get(loanPath(d.loanId)).data.status == 'active'
             && d.memberId == get(loanPath(d.loanId)).data.memberId
@@ -232,7 +267,9 @@ service cloud.firestore {
         || (hasAccess() && myAccess().memberId != null && resource.data.memberId == myAccess().memberId);
       allow create: if validEntry(no) && entryCreateOk(no);
       // Approve or reject: only Chairman or Admin, and never the person who recorded it.
+      // entries of a closed year are read-only
       allow update: if isApprover()
+        && resource.data.year == curYear()
         && resource.data.status == 'pending'
         && resource.data.createdBy != myEmail()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'approvedBy', 'approvedAt'])
@@ -247,6 +284,7 @@ service cloud.firestore {
                     || getAfter(loanPath(resource.data.loanId)).data.lastEntry == no)));
       // Mark the original entry as reversed, together with approving its reversal.
       allow update: if isApprover()
+        && resource.data.year == curYear()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reversedBy'])
         && resource.data.get('reversedBy', null) == null
         && getAfter(entryPath(request.resource.data.reversedBy)).data.status == 'approved'
@@ -266,6 +304,8 @@ service cloud.firestore {
     match /summary/money {
       allow read: if canReadAll();
       allow create, update: if (canRecord() || isApprover()) && moneyChangeOk();
+      // converting totals to a new currency when the year is closed
+      allow update: if isAdmin() && closingYear();
       allow delete: if false;
     }
 
@@ -375,6 +415,39 @@ service cloud.firestore {
       allow read: if canReadAll();
       allow create, update: if (canRecord() || isApprover()) && request.resource.data.keys().hasOnly(['l']);
       allow create, update: if hasAccess() && myAccess().memberId != null && memberLoanIdxOk();
+      allow delete: if false;
+    }
+
+    // ---------- closed years: saved once, never changed ----------
+    match /years/{y} {
+      allow read: if canReadAll();
+      allow create: if isAdmin() && y == string(curYear()) && closingYear()
+        && request.resource.data.year == curYear() && logged();
+      allow update, delete: if false;
+    }
+
+    // ---------- notes page ----------
+    match /society/notes {
+      allow read: if hasAccess();
+      allow create: if isStaff() && request.resource.data.version == 1 && notesOk() && logged();
+      allow update: if isStaff() && request.resource.data.version == resource.data.version + 1 && notesOk() && logged();
+      allow delete: if false;
+    }
+    function notesOk() {
+      return request.resource.data.keys().hasOnly(['text', 'version', 'updatedBy', 'updatedByName', 'updatedAt', 'logId'])
+        && request.resource.data.text is string && request.resource.data.text.size() <= 50000
+        && request.resource.data.updatedBy == myEmail() && request.resource.data.updatedAt == request.time;
+    }
+
+    // ---------- conflicts: the other version of an edit, for the Admin to settle ----------
+    match /conflicts/{id} {
+      allow read: if isAdmin();
+      allow create: if hasAccess() && request.resource.data.by == myEmail()
+        && request.resource.data.at == request.time && request.resource.data.resolved == false
+        && request.resource.data.kind in ['member', 'settings', 'notes'];
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['resolved', 'resolution', 'resolvedBy', 'resolvedAt'])
+        && request.resource.data.resolved == true && request.resource.data.resolvedBy == myEmail();
       allow delete: if false;
     }
 

@@ -4,14 +4,14 @@ import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signO
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, onSnapshot, getDoc, getDocs,
   query, where, orderBy, limit, startAfter, runTransaction, writeBatch, serverTimestamp, waitForPendingWrites, increment,
-  terminate, clearIndexedDbPersistence
+  terminate, clearIndexedDbPersistence, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '4.0.0 (Phase 4)';
+const APP_VERSION = '5.0.0 (Phase 5)';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -73,9 +73,16 @@ addEventListener('online', badge);
 addEventListener('offline', badge);
 
 // Every write goes through here: it saves on the phone at once and syncs when online.
-function commit(batch, okMsg) {
+// j (optional) describes the change, so a refused change can be listed under "Not saved"
+// and, for member details, settings and notes, kept as a conflict for the Admin to settle.
+function commit(batch, okMsg, j) {
   markSyncing();
-  batch.commit().catch(e => toast(t('notSaved', { reason: friendlyError(e) })));
+  const id = j ? journalAdd(j) : null;
+  batch.commit().then(() => { if (id) journalRemove(id); }).catch(e => {
+    toast(t('notSaved', { reason: friendlyError(e) }));
+    if (id) journalRemove(id);
+    writeFailed(j || { label: okMsg || t('aChange') }, e);
+  });
   if (okMsg) toast(okMsg);
 }
 // Adds an activity-log entry to a batch or transaction; returns its id.
@@ -148,6 +155,7 @@ function watchAccess() {
     S.access = d;
     if (canReadAll()) { watchIndex(); watchMoney(); watchLoans(); } else stopIndex();
     if (first || roleChanged) route();
+    if (first) journalCheck();
   }, showError);
 }
 
@@ -158,7 +166,7 @@ function watchIndex() {
   S.indexSub = onSnapshot(doc(db, 'summary', 'memberIndex'), snap => {
     const first = S.index == null;
     S.index = snap.exists() ? (snap.data().m || {}) : {};
-    if (S.route === 'home' || (first && ['contribution', 'payment', 'withdrawal', 'owing', 'user-edit'].includes(S.route))) route();
+    if (S.route === 'home' || (first && ['contribution', 'payment', 'withdrawal', 'owing', 'user-edit', 'yearend'].includes(S.route))) route();
     else if (S.route === 'members') memberList();
   }, () => {});
 }
@@ -182,7 +190,7 @@ function watchMoney() {
   S.moneySub = onSnapshot(doc(db, 'summary', 'money'), snap => {
     const first = S.money == null;
     S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
-    if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook'].includes(S.route))) route();
+    if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook', 'yearend'].includes(S.route))) route();
     else if (S.route === 'savings') savingsTotals();
   }, () => {});
 }
@@ -196,10 +204,11 @@ const ROUTES = {
   withdrawal: id => id ? moneyForm('withdrawal', id) : picker('withdrawal'),
   receipt: receiptView, approvals, owing, import: importScreen,
   loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment'),
-  cashbook, cashentry: cashEntryForm, monthcheck: monthCheck, reports, reminders
+  cashbook, cashentry: cashEntryForm, monthcheck: monthCheck, reports, reminders,
+  notes: notesScreen, yearend: yearEnd, backup: backupScreen, conflicts, notsaved: notSaved, year: yearView
 };
 function route() {
-  if (!S.access) return;
+  if (!S.access || S.restoring) return;
   const [r, ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   const arg = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
   S.route = ROUTES[r] ? r : 'home';
@@ -222,7 +231,8 @@ function showNav(r) {
   const on = k => r === k || (k === 'members' && r.startsWith('member')) || (k === 'more' && ['settings', 'users', 'user-edit', 'requests', 'log', 'import'].includes(r))
     || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r))
     || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r))
-    || (k === 'home' && ['cashbook', 'cashentry', 'monthcheck', 'reports', 'reminders'].includes(r));
+    || (k === 'home' && ['cashbook', 'cashentry', 'monthcheck', 'reports', 'reminders', 'notes'].includes(r))
+    || (k === 'more' && ['yearend', 'backup', 'conflicts', 'notsaved', 'year'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -353,9 +363,9 @@ function settingsForm(isNew) {
       <button class="btn block" id="cat-add">${t('addCategory')}</button>`}
     <div class="btnrow"><button class="btn primary big" id="save">${isNew ? t('createSociety') : t('save')}</button>
     ${isNew ? '' : `<a class="btn" href="#/more">${t('cancel')}</a>`}</div>
-    ${isNew ? signOutBtn() : ''}</section>`);
+    ${isNew ? `<p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` + signOutBtn() : ''}</section>`);
 
-  if (isNew) wireSignOut();
+  if (isNew) { wireSignOut(); $('#restore-link').onclick = ev => { ev.preventDefault(); restoreScreen(); }; }
   if (!locked) {
     $('#s-country').onchange = e => {
       const c = COUNTRIES.find(x => x[0] === e.target.value); if (!c) return;
@@ -453,7 +463,8 @@ function saveSettings() {
   const b = writeBatch(db);
   const logId = addLog(b, 'settingsChanged');
   b.update(doc(db, 'society', 'settings'), { ...d, version: (S.settings.version || 1) + 1, logId, updatedAt: serverTimestamp() });
-  commit(b, t('saved'));
+  commit(b, t('saved'), { label: t('navSettings'), check: { path: 'society/settings', field: 'logId', value: logId },
+    conflict: { kind: 'settings', path: 'society/settings', data: d, baseVersion: S.settings.version || 1 } });
   go('more');
 }
 
@@ -476,7 +487,8 @@ function home() {
     : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>
     <ul class="list mt"><li><a href="#/reminders"><span>${t('navReminders')}</span><small>${t('remindersSub')}</small></a></li>
       <li><a href="#/cashbook"><span>${t('navCashbook')}</span><small>${t('cashbookSub')}</small></a></li>
-      <li><a href="#/reports"><span>${t('navReports')}</span><small>${t('reportsSub')}</small></a></li></ul>`);
+      <li><a href="#/reports"><span>${t('navReports')}</span><small>${t('reportsSub')}</small></a></li>
+      <li><a href="#/notes"><span>${t('navNotes')}</span><small>${t('notesSub')}</small></a></li></ul>`);
 }
 
 // ---------- members ----------
@@ -587,7 +599,9 @@ async function saveMember(id, d, c) {
     b.update(doc(db, 'members', id), { name, status, joinDate, regularAmount, version: (d.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
     b.set(doc(db, 'memberContacts', id), contact);
     b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: idxValue(name, status, regularAmount, joinDate) });
-    commit(b, t('saved'));
+    const { updatedAt, ...contactData } = contact;
+    commit(b, t('saved'), { label: `${t('editMember')}: ${name}`, check: { path: 'members/' + id, field: 'logId', value: logId },
+      conflict: { kind: 'member', path: 'members/' + id, data: { name, status, joinDate, regularAmount }, contact: contactData, baseVersion: d.version || 1 } });
     return go('member/' + id);
   }
 
@@ -628,11 +642,14 @@ function more() {
   const items = [];
   if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['import', 'navImport']);
   if (isApprover()) items.push(['approvals', 'navApprovals']);
-  items.push(['reminders', 'navReminders']);
+  items.push(['reminders', 'navReminders'], ['notes', 'navNotes']);
+  if (isAdmin()) items.push(['yearend', 'navYearEnd'], ['backup', 'navBackup'], ['conflicts', 'navConflicts']);
+  const failedN = failedList().length;
+  if (failedN) items.unshift(['notsaved', 'navNotSaved']);
   if (canReadAll()) items.push(['cashbook', 'navCashbook'], ['reports', 'navReports']);
   if (canSeeLog()) items.push(['log', 'navLog']);
   view(`<section class="card"><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p></section>
-    ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}</span></a></li>`).join('')}</ul>` : ''}
+    ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}${r === 'notsaved' ? ' (' + failedN + ')' : ''}</span></a></li>`).join('')}</ul>` : ''}
     <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>${signOutBtn()}</section>`);
   wireSignOut();
 }
@@ -817,6 +834,7 @@ function moneyDelta(e, sign) {
     case 'writeoff': tt.loansOut = -a; tt.writtenOff = a; m.lo = -a; break;
     case 'income': tt.income = a; break;
     case 'expense': tt.expense = a; break;
+    case 'dividend': tt.savings = a; m.s = a; tt.dividends = a; break;
     default: break; // openingCash: cash/bank only
   }
   if (e.type === 'transfer') { tt[e.account] = -a; tt[e.account === 'cash' ? 'bank' : 'cash'] = a; }
@@ -982,7 +1000,7 @@ function saveEntry(kind, r) {
   b.set(doc(db, 'entries', e.receiptNo), e);
   if (e.status === 'approved') applyMoney(b, e, 1);
   addLog(b, 'entry_' + kind, `${e.receiptNo} ${r.name} ${F.money(amount)}`);
-  commit(b, e.status === 'pending' ? t('sentForApproval') : t('saved'));
+  commit(b, e.status === 'pending' ? t('sentForApproval') : t('saved'), entryJournal(e));
   S.lastReceipt = { ...e, createdAt: null };
   go('receipt/' + e.receiptNo);
 }
@@ -1032,7 +1050,7 @@ async function receiptView(no) {
       if (ph) wa = 'https://wa.me/' + ph.replace(/\D/g, '') + '?text=' + encodeURIComponent(receiptText(e));
     } catch (err) { /* offline */ }
   }
-  const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && !['reversal', 'writeoff'].includes(e.type);
+  const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && !['reversal', 'writeoff', 'dividend'].includes(e.type) && e.year === S.settings.currentYear;
   view(`<section class="card"><h1>${t('receipt')}</h1><pre class="rtext">${esc(receiptText(e))}</pre>
     <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button><button class="btn" id="copy">${t('copy')}</button></div>
     ${wa ? `<a class="btn block" href="${wa}" target="_blank" rel="noopener">${t('whatsappMember')}</a>` : ''}
@@ -1357,7 +1375,7 @@ function watchLoans() {
   S.loanSub = onSnapshot(doc(db, 'summary', 'loanIndex'), snap => {
     const first = S.loanIndex == null;
     S.loanIndex = snap.exists() ? (snap.data().l || {}) : {};
-    if (['home', 'loans', 'reminders'].includes(S.route) || (first && ['repayment', 'apply'].includes(S.route))) route();
+    if (['home', 'loans', 'reminders'].includes(S.route) || (first && ['repayment', 'apply', 'yearend'].includes(S.route))) route();
   }, () => {});
 }
 
@@ -1521,7 +1539,7 @@ async function applyForm(arg) {
     b.set(doc(db, 'loanLocks', mid), { loanId: L.loanId });
     b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '' }) } }, { merge: true });
     addLog(b, 'loanApplied', `${me.name} ${F.money(c.p)}`);
-    commit(b, t('applicationSent'));
+    commit(b, t('applicationSent'), { label: `${t('newApplication')}: ${me.name} ${F.money(c.p)}`, check: { path: 'loans/' + L.loanId } });
     go('loan/' + L.loanId);
   };
 }
@@ -1647,7 +1665,7 @@ function payOut(L) {
   b.update(doc(db, 'loans', L.loanId), { status: 'active', disbursedBy: S.email, disbursedAt: serverTimestamp(), disburseDate: date, lastEntry: e.receiptNo });
   b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: date, status: 'active' }) } }, { merge: true });
   addLog(b, 'entry_disbursement', `${e.receiptNo} ${L.memberName} ${F.money(L.principal)}`);
-  commit(b, t('saved'));
+  commit(b, t('saved'), entryJournal(e));
   S.lastReceipt = { ...e, createdAt: null };
   go('receipt/' + e.receiptNo);
 }
@@ -1691,7 +1709,7 @@ function repayForm(mid) {
     b.update(doc(db, 'loans', L.loanId), { repaid: increment(amount), lastEntry: e.receiptNo, status });
     if (status === 'repaid') setLoanIdx(b, L.loanId, 'repaid');
     addLog(b, 'entry_repayment', `${e.receiptNo} ${L.memberName} ${F.money(amount)}`);
-    commit(b, status === 'repaid' ? t('loanCleared') : t('saved'));
+    commit(b, status === 'repaid' ? t('loanCleared') : t('saved'), entryJournal(e));
     S.lastReceipt = { ...e, createdAt: null };
     go('receipt/' + e.receiptNo);
   };
@@ -1805,7 +1823,7 @@ function cashEntryForm(kind) {
     b.set(doc(db, 'entries', e.receiptNo), e);
     if (status === 'approved') applyMoney(b, e, 1);
     addLog(b, 'entry_' + kind, `${e.receiptNo} ${typeLabel(e)} ${F.money(amount)}`);
-    commit(b, status === 'pending' ? t('sentForApproval') : t('saved'));
+    commit(b, status === 'pending' ? t('sentForApproval') : t('saved'), entryJournal(e));
     S.lastReceipt = { ...e, createdAt: null };
     go('receipt/' + e.receiptNo);
   };
@@ -2059,4 +2077,489 @@ async function myReminders() {
       ${lst.dueNow > 0 ? `<p class="${lst.overdue ? 'warn' : ''}">${t(lst.overdue ? 'loanOverdueYou' : 'dueNowLine', { amount: F.money(lst.dueNow) })}</p>` : ''}
       ${lst.next ? `<p>${t('nextDue')}: ${F.money(lst.next.remaining)} · ${F.fmtYMD(lst.next.date)}</p>` : ''}
       <a class="btn block" href="#/loan/${esc(L.loanId)}">${t('openLoan')}</a></section>` : ''}`);
+}
+
+// =====================================================================
+// PHASE 5: not-saved list, conflicts, notes, year-end, backup, restore
+// =====================================================================
+const JKEY = 'tb.journal', FKEY = 'tb.failed';
+const SESSION = Math.random().toString(36).slice(2);
+const lsGet = k => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch (e) { return []; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full */ } };
+const failedList = () => lsGet(FKEY).filter(f => f.user === S.email);
+
+function entryJournal(e) {
+  return { label: `${typeLabel(e)}${e.memberName ? ' · ' + e.memberName : ''} · ${F.money(e.amount)} (${e.receiptNo})`, check: { path: 'entries/' + e.receiptNo } };
+}
+function journalAdd(j) {
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const list = lsGet(JKEY);
+  list.push({ id, j, user: S.email, at: Date.now(), session: SESSION });
+  lsSet(JKEY, list.slice(-200));
+  return id;
+}
+function journalRemove(id) { lsSet(JKEY, lsGet(JKEY).filter(x => x.id !== id)); }
+function writeFailed(j, e) {
+  const list = lsGet(FKEY);
+  list.push({ label: j.label, reason: friendlyError(e), at: Date.now(), user: S.email });
+  lsSet(FKEY, list.slice(-100));
+  // A refused edit of member details, settings or notes: keep both versions for the Admin.
+  if (j.conflict && db) {
+    const b = writeBatch(db);
+    b.set(doc(collection(db, 'conflicts')), { ...j.conflict, contact: j.conflict.contact || null, label: j.label,
+      by: S.email, byName: (S.access && S.access.name) || S.email, at: serverTimestamp(), resolved: false });
+    b.commit().catch(() => {});
+  }
+}
+// Changes queued in an earlier session: once the queue has synced, check each one arrived.
+async function journalCheck() {
+  const old = lsGet(JKEY).filter(x => x.session !== SESSION && x.user === S.email);
+  if (!old.length) return;
+  try { await waitForPendingWrites(db); } catch (e) { return; }
+  for (const x of old) {
+    let ok = true;
+    if (x.j.check) {
+      try {
+        const s = await getDoc(doc(db, ...x.j.check.path.split('/')));
+        ok = s.exists() && (!x.j.check.field || s.data()[x.j.check.field] === x.j.check.value);
+      } catch (e) { continue; } // cannot tell yet; try next time
+    }
+    journalRemove(x.id);
+    if (!ok) { writeFailed(x.j, { code: 'permission-denied' }); toast(t('someNotSaved')); }
+  }
+}
+
+function notSaved() {
+  const list = failedList().sort((a, b) => b.at - a.at);
+  view(`<h1>${t('navNotSaved')}</h1><p class="muted">${t('notSavedIntro')}</p>
+    ${list.length ? `<ul class="list">${list.map((f, i) => `<li class="item"><strong>${esc(f.label)}</strong><br>
+      <small class="muted">${F.fmtDateTime(new Date(f.at))} · ${esc(f.reason)}</small></li>`).join('')}</ul>
+      <button class="btn block" id="ns-clear">${t('clearList')}</button>` : `<p class="ok">${t('allSaved')}</p>`}`);
+  if ($('#ns-clear')) $('#ns-clear').onclick = () => { lsSet(FKEY, lsGet(FKEY).filter(f => f.user !== S.email)); go('more'); };
+}
+
+// ---------- conflicts (Admin) ----------
+const fieldLabel = k => L['f_' + k] ? t('f_' + k) : k;
+function fieldValue(k, v) {
+  if (v == null || v === '') return '—';
+  if (['regularAmount', 'contributionAmount', 'expenseLimit'].includes(k)) return F.money(v);
+  if (k === 'interestBp') return F.percentInput(v) + '%';
+  if (k === 'status') return t(v);
+  if (k === 'cats') return (v || []).map(c => c.label).join(', ') || '—';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+async function conflicts() {
+  if (!isAdmin()) return go('home');
+  view(loadingHtml());
+  let s;
+  try { s = await getDocs(query(collection(db, 'conflicts'), where('resolved', '==', false), limit(30))); } catch (e) { return view(errBox(e)); }
+  const list = s.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
+  if (!list.length) return view(`<h1>${t('navConflicts')}</h1><p class="muted">${t('conflictsIntro')}</p><p class="ok">${t('noConflicts')}</p>`);
+  const cur = {};
+  for (const c of list) {
+    try { const d = await getDoc(doc(db, ...c.path.split('/'))); cur[c.id] = d.exists() ? d.data() : {}; } catch (e) { cur[c.id] = {}; }
+    if (c.kind === 'member') {
+      try { const d = await getDoc(doc(db, 'memberContacts', c.path.split('/')[1])); cur[c.id].__contact = d.exists() ? d.data() : {}; } catch (e) { /* offline */ }
+    }
+  }
+  view(`<h1>${t('navConflicts')}</h1><p class="muted">${t('conflictsIntro')}</p>
+    ${list.map((c, i) => {
+      const now = cur[c.id] || {}, rows = [];
+      Object.keys(c.data || {}).forEach(k => { if (JSON.stringify(now[k] ?? null) !== JSON.stringify(c.data[k] ?? null)) rows.push([k, now[k], c.data[k]]); });
+      if (c.contact) Object.keys(c.contact).forEach(k => { const nv = (now.__contact || {})[k]; if (JSON.stringify(nv ?? null) !== JSON.stringify(c.contact[k] ?? null)) rows.push([k, nv, c.contact[k]]); });
+      return `<section class="card"><h2>${esc(c.label)}</h2>
+        <p class="muted small">${t('conflictBy', { name: esc(c.byName), date: c.at ? F.fmtDateTime(c.at.toDate()) : '' })}</p>
+        ${rows.length ? `<div class="scrollx"><table class="rtable"><thead><tr><th>${t('fieldCol')}</th><th>${t('savedNow')}</th><th>${t('otherVersion')}</th></tr></thead><tbody>
+          ${rows.map(([k, a, b]) => `<tr><td>${esc(fieldLabel(k))}</td><td>${esc(fieldValue(k, a))}</td><td>${esc(fieldValue(k, b))}</td></tr>`).join('')}</tbody></table></div>`
+          : `<p class="muted">${t('noDifference')}</p>`}
+        <div class="btnrow"><button class="btn" data-keep="${i}">${t('keepSaved')}</button>${rows.length ? `<button class="btn primary" data-use="${i}">${t('useOther')}</button>` : ''}</div></section>`;
+    }).join('')}`);
+  const resolve = (b, c, how) => b.update(doc(db, 'conflicts', c.id), { resolved: true, resolution: how, resolvedBy: S.email, resolvedAt: serverTimestamp() });
+  $$('[data-keep]').forEach(btn => { btn.onclick = () => { const c = list[+btn.dataset.keep], b = writeBatch(db); resolve(b, c, 'kept'); commit(b, t('saved')); btn.closest('section').remove(); }; });
+  $$('[data-use]').forEach(btn => {
+    btn.onclick = () => {
+      const c = list[+btn.dataset.use], now = cur[c.id] || {}, b = writeBatch(db);
+      const logId = addLog(b, 'conflictSettled', c.label);
+      const ref = doc(db, ...c.path.split('/'));
+      if (c.kind === 'member') {
+        const id = c.path.split('/')[1];
+        b.update(ref, { ...c.data, version: (now.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
+        if (c.contact) b.set(doc(db, 'memberContacts', id), { ...c.contact, consent: c.contact.consent ?? true, updatedAt: serverTimestamp() });
+        b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: idxValue(c.data.name, c.data.status, c.data.regularAmount, c.data.joinDate) });
+      } else if (c.kind === 'settings') {
+        const d = { ...c.data };
+        if (S.settings.currencyLocked) ['country', 'currency', 'currencySymbol', 'decimals'].forEach(k => delete d[k]);
+        delete d.adminEmails; delete d.currentYear; delete d.currencyLocked;
+        b.update(ref, { ...d, version: (now.version || 1) + 1, logId, updatedAt: serverTimestamp() });
+      } else if (c.kind === 'notes') {
+        b.update(ref, { text: c.data.text, version: (now.version || 1) + 1, updatedBy: S.email, updatedByName: S.access.name || S.email, updatedAt: serverTimestamp(), logId });
+      }
+      resolve(b, c, 'other');
+      commit(b, t('saved'));
+      btn.closest('section').remove();
+    };
+  });
+}
+
+// ---------- notes page ----------
+async function notesScreen() {
+  view(loadingHtml());
+  let n = null;
+  try { const s = await getDoc(doc(db, 'society', 'notes')); if (s.exists()) n = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline, nothing cached */ }
+  const text = (n && n.text) || '';
+  const meta = n && n.updatedByName ? `<p class="muted small">${t('notesUpdated', { name: esc(n.updatedByName), date: n.updatedAt ? F.fmtDateTime(n.updatedAt.toDate()) : t('justNow') })}</p>` : '';
+  if (!isStaff()) return view(`<section class="card"><h1>${t('navNotes')}</h1>${meta}${text ? `<div class="notes">${esc(text)}</div>` : `<p class="muted">${t('notesEmpty')}</p>`}</section>`);
+  view(`<section class="card"><h1>${t('navNotes')}</h1><p class="muted">${t('notesIntro')}</p>${meta}
+    <textarea id="n-text" rows="18" maxlength="50000">${esc(text)}</textarea>
+    <div class="btnrow"><button class="btn primary big" id="n-save">${t('save')}</button><button class="btn" id="n-print">${t('print')}</button></div></section>`);
+  $('#n-print').onclick = () => window.print();
+  $('#n-save').onclick = () => {
+    const newText = $('#n-text').value;
+    const b = writeBatch(db), logId = addLog(b, 'notesChanged');
+    const base = (n && n.version) || 0;
+    const data = { text: newText, version: base + 1, updatedBy: S.email, updatedByName: S.access.name || S.email, updatedAt: serverTimestamp(), logId };
+    if (n) b.update(doc(db, 'society', 'notes'), data); else b.set(doc(db, 'society', 'notes'), data);
+    commit(b, t('saved'), { label: t('navNotes'), check: { path: 'society/notes', field: 'logId', value: logId },
+      conflict: { kind: 'notes', path: 'society/notes', data: { text: newText }, baseVersion: base } });
+    n = { ...data, updatedAt: null };
+  };
+}
+
+// ---------- year-end ----------
+const yearLabel = y => S.settings.yearStartMonth === 1 ? String(y) : `${y}/${String((y + 1) % 100).padStart(2, '0')}`;
+function summarise(list) {
+  const r = { interest: 0, fees: 0, other: 0, expense: 0, dividends: 0 };
+  for (const e of list) {
+    if (e.status !== 'approved') continue;
+    const rev = e.type === 'reversal', sign = rev ? -1 : 1, type = rev ? e.origType : e.type, a = e.amount * sign;
+    if (type === 'disbursement') r.interest += (e.interest || 0) * sign;
+    else if (type === 'payment') r.fees += a;
+    else if (type === 'income') r.other += a;
+    else if (type === 'expense') r.expense += a;
+    else if (type === 'dividend') r.dividends += a;
+  }
+  r.income = r.interest + r.fees + r.other;
+  r.surplus = r.income - r.expense;
+  return r;
+}
+async function yearEnd() {
+  if (!isAdmin()) return go('home');
+  if (!S.money || !S.loanIndex || !S.index) return view(loadingHtml());
+  const st = S.settings, Y = st.currentYear, [from, to] = yearRange(Y), label = yearLabel(Y), nextLabel = yearLabel(Y + 1);
+  view(loadingHtml());
+  let pend, ys, past;
+  try {
+    [pend, ys, past] = await Promise.all([
+      getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))),
+      getDocs(query(collection(db, 'entries'), where('year', '==', Y), limit(10000))),
+      getDocs(collection(db, 'years'))]);
+  } catch (e) { return view(errBox(e)); }
+  const sum = summarise(ys.docs.map(d => d.data()));
+  const apps = loanRows().filter(r => ['applied', 'approved'].includes(r.status)).length;
+  const loansBusy = ((S.money.t || {}).loansOut || 0) > 0 || apps > 0;
+  const holders = indexRows().filter(r => r.status === 'active' && ((S.money.b[r.id] || {}).s || 0) > 0);
+  const totalSav = holders.reduce((a, r) => a + S.money.b[r.id].s, 0);
+  const currencies = listOrFallback('currency', FALLBACK_CURRENCIES, st.currency);
+  view(`<section class="card"><h1>${t('yearEndTitle', { label })}</h1>
+      <p>${t('yearRange', { from: F.fmtYMD(from), to: F.fmtYMD(to) })}</p>
+      ${F.today() < to ? `<p class="muted">${t('closeEarlyNote', { to: F.fmtYMD(to) })}</p>` : ''}
+      ${pend.size ? `<p class="warn">${t('pendingBlock', { n: pend.size })} <a href="#/approvals">${t('navApprovals')}</a></p>` : `<p class="ok">${t('noPending')}</p>`}
+      ${apps ? `<p class="warn">${t('appsWaitingNote', { n: apps })}</p>` : ''}
+      <table class="rtable"><tbody>
+        <tr><td>${t('repTotalIncome')}</td><td>${F.money(sum.income)}</td></tr>
+        <tr><td>${t('repTotalExpenditure')}</td><td>${F.money(sum.expense)}</td></tr>
+        <tr class="tot"><td>${sum.surplus >= 0 ? t('repSurplus') : t('repDeficit')}</td><td>${F.money(Math.abs(sum.surplus))}</td></tr>
+        <tr><td>${t('dividendsShared')}</td><td>${F.money(sum.dividends)}</td></tr></tbody></table></section>
+
+    <section class="card"><h2>${t('dividendsTitle')}</h2><p class="muted">${t('dividendsIntro')}</p>
+      ${sum.dividends ? `<p class="ok">${t('dividendsDone', { amount: F.money(sum.dividends) })}</p>` : holders.length ? `
+      ${field(t('dividendPool', { cur: esc(st.currency) }), `<input id="dv-pool" inputmode="decimal" value="${sum.surplus > 0 ? F.toInput(sum.surplus, st.decimals) : ''}">`, t('dividendPoolHint'))}
+      <button class="btn block" id="dv-prev">${t('previewDividends')}</button><div id="dv-out"></div>` : `<p class="muted">${t('noSavers')}</p>`}</section>
+
+    <section class="card"><h2>${t('closeYearTitle', { label })}</h2><p>${t('closeYearIntro', { next: nextLabel })}</p>
+      <label class="chk"><input type="checkbox" id="cy-cur"${loansBusy ? ' disabled' : ''}> ${t('changeCurrency')}</label>
+      ${loansBusy ? `<p class="muted small">${t('currencyNeedsNoLoans')}</p>` : ''}
+      <div id="cy-curbox" hidden>
+        ${field(t('setCurrency'), `<select id="cy-code">${currencies.map(c => opt(c, c, st.currency)).join('')}</select>`)}
+        ${field(t('setSymbol'), `<input id="cy-sym" maxlength="6" value="${esc(st.currencySymbol)}">`)}
+        ${field(t('setDecimals'), `<select id="cy-dec">${[0, 1, 2, 3].map(n => opt(n, n, st.decimals)).join('')}</select>`)}
+        ${field(t('conversionRate', { old: esc(st.currency) }), `<input id="cy-rate" inputmode="decimal">`, t('conversionHint'))}
+      </div>
+      ${field(t('typeToConfirm', { label }), `<input id="cy-confirm" autocomplete="off">`)}
+      <button class="btn primary big block" id="cy-go"${pend.size ? ' disabled' : ''}>${t('closeYearBtn', { label, next: nextLabel })}</button></section>
+
+    <section class="card"><h2>${t('closedYears')}</h2>
+      ${past.size ? `<ul class="list">${past.docs.map(d => d.data()).sort((a, b) => b.year - a.year).map(y => `<li><a href="#/year/${y.year}"><span>${esc(y.label)}</span><small>${t('closedByOn', { name: esc(y.closedByName || ''), date: y.closedAt ? F.fmtDateTime(y.closedAt.toDate()) : '' })}</small></a></li>`).join('')}</ul>`
+        : `<p class="muted">${t('noClosedYears')}</p>`}</section>`);
+
+  if ($('#dv-prev')) $('#dv-prev').onclick = () => {
+    const pool = F.parseMoney($('#dv-pool').value, st.decimals);
+    if (!(pool > 0)) return toast(t('errAmountPositive'));
+    // Share in proportion to savings; leftover kobo go to the largest remainders.
+    const shares = holders.map(r => { const exact = pool * S.money.b[r.id].s / totalSav; return { r, amt: Math.floor(exact), rem: exact - Math.floor(exact) }; });
+    let left = pool - shares.reduce((a, x) => a + x.amt, 0);
+    shares.slice().sort((a, b) => b.rem - a.rem).forEach(x => { if (left > 0) { x.amt++; left--; } });
+    const list = shares.filter(x => x.amt > 0);
+    $('#dv-out').innerHTML = `<div class="scrollx"><table class="rtable"><thead><tr><th>${t('memberLabel')}</th><th>${t('tileSavings')}</th><th>${t('dividendCol')}</th></tr></thead><tbody>
+      ${list.map(x => `<tr><td>${esc(x.r.name)}</td><td>${F.money(S.money.b[x.r.id].s)}</td><td>${F.money(x.amt)}</td></tr>`).join('')}
+      <tr class="tot"><td>${t('totalLine')}</td><td>${F.money(totalSav)}</td><td>${F.money(pool)}</td></tr></tbody></table></div>
+      <p class="muted">${t('dividendExplain')}</p><button class="btn primary big block" id="dv-go">${t('postDividends')}</button>`;
+    $('#dv-go').onclick = () => postDividends(list, pool, Y, to);
+  };
+  $('#cy-cur').onchange = () => { $('#cy-curbox').hidden = !$('#cy-cur').checked; };
+  $('#cy-code').onchange = e => { const ci = F.currencyInfo(e.target.value); $('#cy-sym').value = ci.symbol; $('#cy-dec').value = ci.decimals; };
+  $('#cy-go').onclick = () => closeYear(Y, from, to, sum);
+}
+
+async function postDividends(list, pool, Y, to) {
+  if (!navigator.onLine) return toast(t('needsNet'));
+  if (!confirm(t('confirmDividends', { amount: F.money(pool), n: list.length }))) return;
+  const btn = $('#dv-go'); btn.disabled = true;
+  const date = F.today() < to ? F.today() : to;
+  try {
+    markSyncing();
+    for (let i = 0; i < list.length; i += 200) {
+      const b = writeBatch(db), acc = { t: {}, b: {} };
+      let last = null;
+      for (const x of list.slice(i, i + 200)) {
+        const e = baseEntry('dividend', { category: 'savings', memberId: x.r.id, memberName: x.r.name, amount: x.amt, account: 'none', date, note: t('dividendNote', { label: yearLabel(Y) }), status: 'approved' });
+        b.set(doc(db, 'entries', e.receiptNo), e);
+        addMoney(acc, e, 1);
+        last = e.receiptNo;
+      }
+      writeMoney(b, acc, last, null);
+      addLog(b, 'dividends', `${yearLabel(Y)}: ${F.money(pool)}`);
+      await b.commit();
+      btn.textContent = t('importProgress', { done: Math.min(i + 200, list.length), total: list.length });
+    }
+    toast(t('dividendsPosted'));
+    route();
+  } catch (e) { btn.disabled = false; toast(t('notSaved', { reason: friendlyError(e) })); }
+}
+
+async function closeYear(Y, from, to, sum) {
+  const st = S.settings, label = yearLabel(Y);
+  if ($('#cy-confirm').value.trim() !== label) return toast(t('errTypeLabel', { label }));
+  if (!navigator.onLine) return toast(t('needsNet'));
+  let newCur = null;
+  if ($('#cy-cur').checked) {
+    const rate = Number($('#cy-rate').value);
+    if (!(rate > 0)) return toast(t('errRate'));
+    newCur = { currency: $('#cy-code').value, currencySymbol: $('#cy-sym').value.trim() || $('#cy-code').value, decimals: parseInt($('#cy-dec').value, 10), rate };
+  }
+  if (!confirm(t('confirmCloseYear', { label, next: yearLabel(Y + 1) }))) return;
+  const m = S.money || { t: {}, b: {} }, b = writeBatch(db);
+  const logId = addLog(b, 'yearClosed', label + (newCur ? ` (${st.currency} → ${newCur.currency} @ ${newCur.rate})` : ''));
+  b.set(doc(db, 'years', String(Y)), { year: Y, label, from, to, currency: st.currency, currencySymbol: st.currencySymbol, decimals: st.decimals,
+    totals: m.t || {}, balances: m.b || {}, summary: { income: sum.income, expense: sum.expense, surplus: sum.surplus, dividends: sum.dividends },
+    closedBy: S.email, closedByName: S.access.name || S.email, closedAt: serverTimestamp(), logId });
+  const upd = { currentYear: Y + 1, currencyLocked: false, version: (st.version || 1) + 1, logId, updatedAt: serverTimestamp() };
+  if (newCur) {
+    const conv = v => Math.round((v || 0) / 10 ** st.decimals * newCur.rate * 10 ** newCur.decimals);
+    Object.assign(upd, { currency: newCur.currency, currencySymbol: newCur.currencySymbol, decimals: newCur.decimals,
+      contributionAmount: conv(st.contributionAmount), expenseLimit: conv(st.expenseLimit) });
+    const nt = {}, nb = {};
+    for (const k in (m.t || {})) nt[k] = conv(m.t[k]);
+    for (const id in (m.b || {})) { nb[id] = {}; for (const k in m.b[id]) nb[id][k] = k === 'l' ? '' : conv(m.b[id][k]); }
+    b.set(doc(db, 'summary', 'money'), { t: nt, b: nb, rm: {}, lastEntry: 'year-' + (Y + 1) });
+    // Member-specific amounts were in the old currency: they go back to the society amount.
+    const custom = indexRows().filter(r => r.regular != null);
+    if (custom.length > 300) return toast(t('tooManyCustom'));
+    const idx = {};
+    for (const r of custom) {
+      let md = null;
+      try { const ms = await getDoc(doc(db, 'members', r.id)); md = ms.exists() ? ms.data() : null; } catch (e) { /* skip */ }
+      if (!md) continue;
+      b.update(doc(db, 'members', r.id), { regularAmount: null, version: (md.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
+      idx['m.' + r.id] = idxValue(r.name, r.status, null, r.joinDate);
+    }
+    if (Object.keys(idx).length) b.update(doc(db, 'summary', 'memberIndex'), idx);
+  }
+  b.update(doc(db, 'society', 'settings'), upd);
+  commit(b, t('yearClosedMsg', { label, next: yearLabel(Y + 1) }));
+  go('home');
+}
+
+async function yearView(y) {
+  if (!canReadAll()) return go('home');
+  view(loadingHtml());
+  let d = null;
+  try { const s = await getDoc(doc(db, 'years', String(y))); if (s.exists()) d = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  if (!d) return view(`<p class="pad">${t('yearNotFound')}</p>`);
+  const cfg = { currencySymbol: d.currencySymbol, decimals: d.decimals };
+  const mm = v => F.money(v || 0, cfg), tt = d.totals || {};
+  const names = Object.fromEntries(indexRows().map(r => [r.id, r.name]));
+  const rows = Object.entries(d.balances || {}).map(([id, b]) => ({ id, name: names[id] || F.memberNo(id), b })).sort((a, b) => a.name.localeCompare(b.name));
+  view(`<section class="card report"><div class="rhead"><h1>${esc(S.settings.name)}</h1>
+    <p><strong>${t('closedYearReport', { label: esc(d.label) })}</strong> · ${F.fmtYMD(d.from)} – ${F.fmtYMD(d.to)}</p>
+    <p class="muted">${t('allAmountsIn', { cur: esc(d.currency), sym: esc(d.currencySymbol) })} · ${t('closedByOn', { name: esc(d.closedByName || ''), date: d.closedAt ? F.fmtDateTime(d.closedAt.toDate()) : '' })}</p></div>
+    <p class="muted small">${t('readOnlyYear')}</p>
+    <button class="btn noprint" id="yv-print">${t('print')}</button>
+    <h2>${t('repIncomeExp')}</h2><table class="rtable"><tbody>
+      <tr><td>${t('repTotalIncome')}</td><td>${mm(d.summary && d.summary.income)}</td></tr>
+      <tr><td>${t('repTotalExpenditure')}</td><td>${mm(d.summary && d.summary.expense)}</td></tr>
+      <tr class="tot"><td>${t('repSurplus')}</td><td>${mm(d.summary && d.summary.surplus)}</td></tr>
+      <tr><td>${t('dividendsShared')}</td><td>${mm(d.summary && d.summary.dividends)}</td></tr></tbody></table>
+    <h2>${t('positionAtClose')}</h2><table class="rtable"><tbody>
+      <tr><td>${t('tileSavings')}</td><td>${mm(tt.savings)}</td></tr><tr><td>${t('tileShares')}</td><td>${mm(tt.shares)}</td></tr>
+      <tr><td>${t('tileLoans')}</td><td>${mm(tt.loansOut)}</td></tr><tr><td>${t('tileCashOnly')}</td><td>${mm(tt.cash)}</td></tr>
+      <tr><td>${t('tileBank')}</td><td>${mm(tt.bank)}</td></tr></tbody></table>
+    <h2>${t('balancesAtClose')}</h2><div class="scrollx"><table class="rtable wide"><thead><tr><th>${t('memberLabel')}</th><th>${t('tileSavings')}</th><th>${t('tileShares')}</th><th>${t('feesPaid')}</th><th>${t('outstanding')}</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.name)}</td><td>${mm(r.b.s)}</td><td>${mm(r.b.sh)}</td><td>${mm(r.b.f)}</td><td>${mm(r.b.lo)}</td></tr>`).join('')}</tbody></table></div></section>`);
+  $('#yv-print').onclick = () => window.print();
+}
+
+// ---------- backup and restore (encrypted with a passphrase, AES-GCM) ----------
+const BACKUP_COLLS = ['society', 'access', 'members', 'memberContacts', 'summary', 'entries', 'loans', 'loanLocks', 'checks', 'years', 'conflicts', 'requests', 'log'];
+function toPlain(v) {
+  if (v instanceof Timestamp) return { __ts: v.toMillis() };
+  if (Array.isArray(v)) return v.map(toPlain);
+  if (v && typeof v === 'object') { const o = {}; for (const k in v) o[k] = toPlain(v[k]); return o; }
+  return v;
+}
+function fromPlain(v) {
+  if (Array.isArray(v)) return v.map(fromPlain);
+  if (v && typeof v === 'object') {
+    if (Object.keys(v).length === 1 && typeof v.__ts === 'number') return Timestamp.fromMillis(v.__ts);
+    const o = {}; for (const k in v) o[k] = fromPlain(v[k]); return o;
+  }
+  return v;
+}
+async function deriveKey(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function streamBytes(bytes, Stream, kind) {
+  const out = new Blob([bytes]).stream().pipeThrough(new Stream(kind));
+  return new Uint8Array(await new Response(out).arrayBuffer());
+}
+async function encryptBackup(obj, pass) {
+  let data = new TextEncoder().encode(JSON.stringify(obj)), z = 0;
+  if (window.CompressionStream) { data = await streamBytes(data, CompressionStream, 'gzip'); z = 1; }
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await deriveKey(pass, salt), data));
+  const out = new Uint8Array(33 + ct.length);
+  out.set(new TextEncoder().encode('TBX1'), 0); out[4] = z; out.set(salt, 5); out.set(iv, 21); out.set(ct, 33);
+  return out;
+}
+async function decryptBackup(buf, pass) {
+  const u = new Uint8Array(buf);
+  if (u.length < 34 || new TextDecoder().decode(u.slice(0, 4)) !== 'TBX1') throw new Error(t('errNotBackup'));
+  let pt;
+  try { pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(21, 33) }, await deriveKey(pass, u.slice(5, 21)), u.slice(33))); }
+  catch (e) { throw new Error(t('errBadPassphrase')); }
+  if (u[4]) {
+    if (!window.DecompressionStream) throw new Error(t('errOldBrowser'));
+    pt = await streamBytes(pt, DecompressionStream, 'gzip');
+  }
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+function backupScreen() {
+  if (!isAdmin()) return go('home');
+  const last = localStorage.getItem('tb.lastBackup');
+  view(`<section class="card"><h1>${t('navBackup')}</h1><p>${t('backupIntro')}</p>
+    ${last ? `<p class="muted">${t('lastBackup', { date: F.fmtDateTime(new Date(+last)) })}</p>` : ''}<div id="errs"></div>
+    ${field(t('passphrase'), `<input id="bk-p1" type="password" autocomplete="new-password">`, t('passphraseHint'))}
+    ${field(t('passphraseAgain'), `<input id="bk-p2" type="password" autocomplete="new-password">`)}
+    <button class="btn primary big block" id="bk-go">${t('makeBackup')}</button><div id="bk-out"></div></section>
+    <section class="card"><h2>${t('restoreTitle')}</h2><p class="muted">${t('restoreWhere')}</p></section>`);
+  $('#bk-go').onclick = async () => {
+    const p1 = $('#bk-p1').value, p2 = $('#bk-p2').value;
+    if (p1.length < 8) return showErrs([t('errPassShort')]);
+    if (p1 !== p2) return showErrs([t('errPassMatch')]);
+    if (!navigator.onLine) return showErrs([t('needsNet')]);
+    showErrs([]);
+    const btn = $('#bk-go'); btn.disabled = true;
+    try {
+      const data = { app: 'ThriftBox', format: 1, appVersion: APP_VERSION, createdAt: Date.now(), by: S.email, society: S.settings.name, collections: {} };
+      let n = 0;
+      for (const c of BACKUP_COLLS) {
+        btn.textContent = t('backupReading', { what: c });
+        const s = await getDocs(collection(db, c));
+        data.collections[c] = s.docs.map(d => [d.id, toPlain(d.data())]);
+        n += s.size;
+      }
+      btn.textContent = t('backupLocking');
+      const bytes = await encryptBackup(data, p1);
+      const name = `thriftbox-backup-${F.today()}.tbx`;
+      const file = new File([bytes], name, { type: 'application/octet-stream' });
+      localStorage.setItem('tb.lastBackup', String(Date.now()));
+      const b = writeBatch(db); addLog(b, 'backupMade', t('backupCount', { n })); commit(b);
+      btn.textContent = t('makeBackup'); btn.disabled = false;
+      $('#bk-out').innerHTML = `<p class="ok">${t('backupReady', { n, size: Math.ceil(bytes.length / 1024) })}</p>
+        <button class="btn primary block" id="bk-share">${t('shareBackup')}</button><button class="btn block" id="bk-dl">${t('saveBackup')}</button>
+        <p class="warn">${t('passphraseWarning')}</p>`;
+      $('#bk-share').onclick = async () => {
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          try { await navigator.share({ files: [file], title: name }); } catch (e) { if (e.name !== 'AbortError') toast(e.message); }
+        } else toast(t('shareNotSupported'));
+      };
+      $('#bk-dl').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click(); a.remove(); };
+    } catch (e) { btn.disabled = false; btn.textContent = t('makeBackup'); showErrs([friendlyError(e)]); }
+  };
+}
+
+// Restore: only into a new, empty Firebase project, by someone who was an Admin in the backup.
+function restoreScreen() {
+  view(`<section class="card"><h1>${t('restoreTitle')}</h1><p>${t('restoreIntro')}</p><div id="errs"></div>
+    ${field(t('chooseBackup'), `<input type="file" id="rs-file" accept=".tbx,application/octet-stream">`)}
+    ${field(t('passphrase'), `<input id="rs-pass" type="password" autocomplete="off">`)}
+    <button class="btn primary big block" id="rs-open">${t('openBackup')}</button><div id="rs-out"></div>
+    <a class="btn block" href="#" id="rs-back">${t('backToSetup')}</a></section>`);
+  $('#rs-back').onclick = ev => { ev.preventDefault(); showSetup(); };
+  $('#rs-open').onclick = async () => {
+    const f = $('#rs-file').files[0], pass = $('#rs-pass').value;
+    if (!f || !pass) return showErrs([t('errChooseFile')]);
+    let data;
+    try { data = await decryptBackup(await f.arrayBuffer(), pass); } catch (e) { return showErrs([e.message]); }
+    const sdoc = (data.collections.society || []).find(([id]) => id === 'settings');
+    if (!sdoc) return showErrs([t('errNotBackup')]);
+    const settings = fromPlain(sdoc[1]);
+    if (!(settings.adminEmails || []).includes(S.email)) return showErrs([t('restoreNotAdmin', { email: S.email })]);
+    showErrs([]);
+    const count = Object.values(data.collections).reduce((a, l) => a + l.length, 0);
+    $('#rs-out').innerHTML = `<div class="ok">${t('restoreSummary', { name: esc(data.society), date: F.fmtDateTime(new Date(data.createdAt)), n: count })}</div>
+      <button class="btn primary big block" id="rs-go">${t('restoreNow')}</button>`;
+    $('#rs-go').onclick = () => runRestore(data, settings, count);
+  };
+}
+async function runRestore(data, settings, count) {
+  if (!navigator.onLine) return toast(t('needsNet'));
+  if (!confirm(t('confirmRestore'))) return;
+  const btn = $('#rs-go'); btn.disabled = true;
+  const sref = doc(db, 'society', 'settings');
+  S.restoring = true;
+  try {
+    const mine = (data.collections.access || []).find(([id]) => id === S.email);
+    await runTransaction(db, async tx => {
+      if ((await tx.get(sref)).exists()) throw new Error(t('errNotEmpty'));
+      tx.set(sref, { ...settings, restoring: true, restoreBy: S.email });
+      tx.set(doc(db, 'access', S.email), mine ? fromPlain(mine[1]) : { email: S.email, name: S.email, role: 'admin', memberId: null, active: true, logId: null, updatedAt: serverTimestamp() });
+    });
+    let b = writeBatch(db), inBatch = 0, done = 0;
+    for (const [coll, list] of Object.entries(data.collections)) {
+      if (!BACKUP_COLLS.includes(coll)) continue;
+      for (const [id, d] of list) {
+        if (coll === 'society' && id === 'settings') continue;
+        b.set(doc(db, coll, id), fromPlain(d));
+        inBatch++; done++;
+        if (inBatch >= 400) { await b.commit(); b = writeBatch(db); inBatch = 0; btn.textContent = t('importProgress', { done, total: count }); }
+      }
+    }
+    if (inBatch) await b.commit();
+    // Finally put the settings back exactly as they were, which ends restore mode.
+    const fin = writeBatch(db);
+    fin.set(sref, settings);
+    await fin.commit();
+    S.restoring = false;
+    toast(t('restoreDone'));
+    location.hash = '#/home';
+    route();
+  } catch (e) {
+    S.restoring = false;
+    btn.disabled = false;
+    toast(t('restoreFailed', { reason: friendlyError(e) }));
+  }
 }
