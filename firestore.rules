@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// ThriftBox security rules — Phase 3 (adds loans).
+// ThriftBox security rules — Phase 4 (adds cashbook entries and month-end checks).
 // These rules are what really protect the data: the app screens only hide buttons.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -179,7 +179,9 @@ service cloud.firestore {
       return d.keys().hasOnly(['receiptNo', 'type', 'category', 'origType', 'memberId', 'memberName', 'amount', 'account', 'bankRef',
                                'date', 'year', 'note', 'status', 'reverses', 'loanId', 'interest', 'createdBy', 'createdByName', 'createdAt'])
         && d.receiptNo == no && no.matches('^TB-[A-Z0-9]{4}-[0-9]{5,}$')
-        && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash', 'disbursement', 'repayment', 'writeoff']
+        && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash', 'disbursement', 'repayment', 'writeoff',
+                      'income', 'expense', 'transfer']
+        && (d.category == null || (d.category is string && d.category.size() <= 60))
         && d.amount is int && d.amount > 0
         && d.account in ['cash', 'bank', 'none']
         && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
@@ -211,6 +213,12 @@ service cloud.firestore {
             && d.memberId == get(loanPath(d.loanId)).data.memberId && d.account != 'none')
         || (d.type == 'repayment' && canRecord() && d.status == 'approved' && moneyTied(no) && loanTied(no)
             && d.memberId == get(loanPath(d.loanId)).data.memberId && d.account != 'none')
+        // cashbook: money in, transfers, and expenses (over the Admin's limit they wait for approval)
+        || (d.type in ['income', 'transfer'] && canRecord() && d.status == 'approved' && d.account != 'none' && moneyTied(no))
+        || (d.type == 'expense' && canRecord() && d.account != 'none'
+            && (d.status == 'pending'
+                || (d.status == 'approved' && getAfter(settingsPath()).data.expenseLimit > 0
+                    && d.amount <= getAfter(settingsPath()).data.expenseLimit && moneyTied(no))))
         || (d.type == 'writeoff' && isAdmin() && d.status == 'pending' && d.account == 'none'
             && get(loanPath(d.loanId)).data.status == 'active'
             && d.memberId == get(loanPath(d.loanId)).data.memberId
@@ -368,6 +376,18 @@ service cloud.firestore {
       allow create, update: if (canRecord() || isApprover()) && request.resource.data.keys().hasOnly(['l']);
       allow create, update: if hasAccess() && myAccess().memberId != null && memberLoanIdxOk();
       allow delete: if false;
+    }
+
+    // ---------- month-end checks: add only ----------
+    match /checks/{id} {
+      allow read: if canReadAll();
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['month', 'date', 'appCash', 'appBank', 'actualCash', 'actualBank', 'diffCash', 'diffBank', 'note', 'by', 'byName', 'at'])
+        && request.resource.data.by == myEmail() && request.resource.data.at == request.time
+        && request.resource.data.actualCash is int && request.resource.data.actualBank is int
+        && request.resource.data.diffCash == request.resource.data.actualCash - request.resource.data.appCash
+        && request.resource.data.diffBank == request.resource.data.actualBank - request.resource.data.appBank;
+      allow update, delete: if false;
     }
 
     // ---------- activity log: add only, never change or remove ----------

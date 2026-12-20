@@ -11,7 +11,7 @@ import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '3.0.0 (Phase 3)';
+const APP_VERSION = '4.0.0 (Phase 4)';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -182,7 +182,7 @@ function watchMoney() {
   S.moneySub = onSnapshot(doc(db, 'summary', 'money'), snap => {
     const first = S.money == null;
     S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
-    if (['home', 'owing', 'loans'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment'].includes(S.route))) route();
+    if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook'].includes(S.route))) route();
     else if (S.route === 'savings') savingsTotals();
   }, () => {});
 }
@@ -195,7 +195,8 @@ const ROUTES = {
   payment: id => id ? moneyForm('payment', id) : picker('payment'),
   withdrawal: id => id ? moneyForm('withdrawal', id) : picker('withdrawal'),
   receipt: receiptView, approvals, owing, import: importScreen,
-  loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment')
+  loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment'),
+  cashbook, cashentry: cashEntryForm, monthcheck: monthCheck, reports, reminders
 };
 function route() {
   if (!S.access) return;
@@ -220,7 +221,8 @@ function showNav(r) {
   const el = $('#nav'); el.hidden = false;
   const on = k => r === k || (k === 'members' && r.startsWith('member')) || (k === 'more' && ['settings', 'users', 'user-edit', 'requests', 'log', 'import'].includes(r))
     || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r))
-    || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r));
+    || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r))
+    || (k === 'home' && ['cashbook', 'cashentry', 'monthcheck', 'reports', 'reminders'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -345,6 +347,10 @@ function settingsForm(isNew) {
     <h2>${t('secOther')}</h2>
     ${field(t('setExpenseLimit'), `<input id="s-expenseLimit" inputmode="decimal" value="${F.toInput(s.expenseLimit, dec)}">`, t('expenseLimitHint'))}
     ${field(t('setYearStart'), `<select id="s-yearStartMonth">${Array.from({ length: 12 }, (_, i) => opt(i + 1, F.monthName(i + 1), s.yearStartMonth)).join('')}</select>`)}
+    ${isNew ? '' : `<h2>${t('secCategories')}</h2><p class="muted">${t('categoriesIntro')}</p><ul id="catlist" class="list"></ul>
+      <div class="toolbar"><input id="cat-new" maxlength="40" placeholder="${t('newCategory')}">
+      <select id="cat-dir" style="width:auto">${opt('out', t('moneyOut'), 'out')}${opt('in', t('moneyIn'), '')}</select></div>
+      <button class="btn block" id="cat-add">${t('addCategory')}</button>`}
     <div class="btnrow"><button class="btn primary big" id="save">${isNew ? t('createSociety') : t('save')}</button>
     ${isNew ? '' : `<a class="btn" href="#/more">${t('cancel')}</a>`}</div>
     ${isNew ? signOutBtn() : ''}</section>`);
@@ -363,6 +369,21 @@ function settingsForm(isNew) {
     };
   }
   $('#s-frequency').onchange = e => { $('#s-dueDay').innerHTML = dueDayOptions(e.target.value, 1); };
+  if (!isNew) {
+    S.editCats = [...(s.cats || [])];
+    const drawCats = () => {
+      $('#catlist').innerHTML = ['in', 'out'].map(dir => cats(dir, S.editCats).map(c =>
+        `<li class="item">${esc(c.label)} <small class="muted">· ${t(dir === 'in' ? 'moneyIn' : 'moneyOut')}${c.custom ? '' : ' · ' + t('builtIn')}</small></li>`).join('')).join('');
+    };
+    drawCats();
+    $('#cat-add').onclick = () => {
+      const label = $('#cat-new').value.trim();
+      if (!label) return;
+      if (S.editCats.length >= 40) return toast(t('tooManyCats'));
+      S.editCats.push({ id: 'c' + Date.now().toString(36), label: label.slice(0, 40), dir: $('#cat-dir').value });
+      $('#cat-new').value = ''; drawCats(); toast(t('catAddedSave'));
+    };
+  }
   $('#save').onclick = () => isNew ? createSociety() : saveSettings();
 }
 
@@ -391,6 +412,7 @@ function readSettings() {
   d.expenseLimit = F.parseMoney(g('expenseLimit') || '0', d.decimals);
   if (Number.isNaN(d.expenseLimit)) errs.push(t('errAmount', { field: t('setExpenseLimit') }));
   d.yearStartMonth = parseInt(g('yearStartMonth'), 10);
+  if ($('#catlist')) d.cats = S.editCats || [];
   return { d, errs };
 }
 
@@ -451,7 +473,10 @@ function home() {
     ['tileOverdue', S.loanIndex && S.money ? String(activeLoans().filter(r => r.st.overdue).length) : '…', '#/loans']];
   view(`<section class="tiles">${tiles.map(([k, v, href, sub]) => href
     ? `<a class="tile" href="${href}"><span class="num${String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
-    : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>`);
+    : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>
+    <ul class="list mt"><li><a href="#/reminders"><span>${t('navReminders')}</span><small>${t('remindersSub')}</small></a></li>
+      <li><a href="#/cashbook"><span>${t('navCashbook')}</span><small>${t('cashbookSub')}</small></a></li>
+      <li><a href="#/reports"><span>${t('navReports')}</span><small>${t('reportsSub')}</small></a></li></ul>`);
 }
 
 // ---------- members ----------
@@ -603,6 +628,8 @@ function more() {
   const items = [];
   if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['import', 'navImport']);
   if (isApprover()) items.push(['approvals', 'navApprovals']);
+  items.push(['reminders', 'navReminders']);
+  if (canReadAll()) items.push(['cashbook', 'navCashbook'], ['reports', 'navReports']);
   if (canSeeLog()) items.push(['log', 'navLog']);
   view(`<section class="card"><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p></section>
     ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}</span></a></li>`).join('')}</ul>` : ''}
@@ -788,10 +815,13 @@ function moneyDelta(e, sign) {
     case 'disbursement': tt.loansOut = a; tt.interest = (e.interest || 0) * sign; m.lo = a; break;
     case 'repayment': tt.loansOut = -a; tt.repaid = a; m.lo = -a; break;
     case 'writeoff': tt.loansOut = -a; tt.writtenOff = a; m.lo = -a; break;
+    case 'income': tt.income = a; break;
+    case 'expense': tt.expense = a; break;
     default: break; // openingCash: cash/bank only
   }
-  if (e.account === 'cash' || e.account === 'bank') {
-    tt[e.account] = e.type === 'withdrawal' ? -a : e.type === 'disbursement' ? -(e.amount - (e.interest || 0)) * sign : a;
+  if (e.type === 'transfer') { tt[e.account] = -a; tt[e.account === 'cash' ? 'bank' : 'cash'] = a; }
+  else if (e.account === 'cash' || e.account === 'bank') {
+    tt[e.account] = ['withdrawal', 'expense'].includes(e.type) ? -a : e.type === 'disbursement' ? -(e.amount - (e.interest || 0)) * sign : a;
   }
   return { tt, m };
 }
@@ -828,8 +858,10 @@ function lockCurrency(w) {
 const typeLabel = e => e.type === 'contribution' ? t(e.category === 'shares' ? 'type_shares' : 'type_contribution')
   : e.type === 'payment' ? t('cat_' + e.category)
   : e.type === 'opening' ? t(e.category === 'shares' ? 'type_openingShares' : 'type_opening')
+  : ['income', 'expense'].includes(e.type) ? catLabel(e.category)
+  : e.type === 'transfer' ? t(e.account === 'cash' ? 'transferToBank' : 'transferToCash')
   : t('type_' + e.type);
-const signOf = e => ['withdrawal', 'reversal', 'disbursement', 'writeoff'].includes(e.type) ? -1 : 1;
+const signOf = e => ['withdrawal', 'reversal', 'disbursement', 'writeoff', 'expense'].includes(e.type) ? -1 : 1;
 const statusTag = e => e.status === 'pending' ? `<span class="tag pend">${t('st_pending')}</span>`
   : e.status === 'rejected' ? `<span class="tag rej">${t('st_rejected')}</span>`
   : e.reversedBy ? `<span class="tag rej">${t('st_reversed')}</span>` : '';
@@ -1325,7 +1357,7 @@ function watchLoans() {
   S.loanSub = onSnapshot(doc(db, 'summary', 'loanIndex'), snap => {
     const first = S.loanIndex == null;
     S.loanIndex = snap.exists() ? (snap.data().l || {}) : {};
-    if (['home', 'loans'].includes(S.route) || (first && ['repayment', 'apply'].includes(S.route))) route();
+    if (['home', 'loans', 'reminders'].includes(S.route) || (first && ['repayment', 'apply'].includes(S.route))) route();
   }, () => {});
 }
 
@@ -1663,4 +1695,368 @@ function repayForm(mid) {
     S.lastReceipt = { ...e, createdAt: null };
     go('receipt/' + e.receiptNo);
   };
+}
+
+// =====================================================================
+// PHASE 4: cashbook, month-end check, reports, reminders
+// =====================================================================
+const BUILTIN_CATS = { in: ['otherIncome', 'bankInterest', 'donation'], out: ['generalExpense', 'dividend', 'bankCharges', 'meetings', 'stationery', 'transport'] };
+function cats(dir, custom) {
+  const extra = (custom || S.settings.cats || []).filter(c => c.dir === dir).map(c => ({ id: c.id, label: c.label, custom: true }));
+  return [...BUILTIN_CATS[dir].map(id => ({ id, label: t('cat_' + id) })), ...extra];
+}
+function catLabel(id) {
+  if (!id) return '';
+  if (L['cat_' + id]) return t('cat_' + id);
+  const c = (S.settings.cats || []).find(x => x.id === id);
+  return c ? c.label : id;
+}
+// How an entry changes cash and bank (approved entries only).
+function cashEffect(e) {
+  if (e.status !== 'approved') return { cash: 0, bank: 0 };
+  const rev = e.type === 'reversal';
+  const { tt } = moneyDelta(rev ? { ...e, type: e.origType } : e, rev ? -1 : 1);
+  return { cash: tt.cash || 0, bank: tt.bank || 0 };
+}
+const monthLabel = ym => { const [y, m] = ym.split('-').map(Number); return F.monthName(m) + ' ' + y; };
+function downloadCSV(name, rows) {
+  const blob = new Blob(['\uFEFF' + F.toCSV(rows)], { type: 'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const major = v => F.toInput(v || 0, S.settings.decimals);
+
+// ---------- cashbook ----------
+async function cashbook(month) {
+  if (!canReadAll()) return go('home');
+  if (!S.money) return view(loadingHtml());
+  month = /^\d{4}-\d{2}$/.test(month || '') ? month : F.today().slice(0, 7);
+  const start = month + '-01', next = F.addPeriods(start, 1, 'months'), prev = F.addPeriods(start, -1, 'months').slice(0, 7);
+  const isCurrent = month === F.today().slice(0, 7);
+  view(`<div class="monthnav"><a class="btn small" href="#/cashbook/${prev}">‹ ${esc(monthLabel(prev))}</a>
+    <strong>${esc(monthLabel(month))}</strong>${isCurrent ? '<span></span>' : `<a class="btn small" href="#/cashbook/${next.slice(0, 7)}">${esc(monthLabel(next.slice(0, 7)))} ›</a>`}</div>
+    <div id="cb">${loadingHtml()}</div>`);
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), where('date', '>=', start), orderBy('date'), limit(5000))); }
+  catch (e) { const el = $('#cb'); if (el) el.innerHTML = errBox(e); return; }
+  const el = $('#cb'); if (!el) return;
+  const ms = x => (x && x.toMillis ? x.toMillis() : 0);
+  const all = s.docs.map(d => d.data({ serverTimestamps: 'estimate' }));
+  const after = { cash: 0, bank: 0 }, mon = { cashIn: 0, cashOut: 0, bankIn: 0, bankOut: 0 };
+  all.forEach(e => { const c = cashEffect(e); after.cash += c.cash; after.bank += c.bank; });
+  const inMonth = all.filter(e => e.date < next).sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt));
+  inMonth.forEach(e => {
+    const c = cashEffect(e);
+    if (c.cash > 0) mon.cashIn += c.cash; else mon.cashOut -= c.cash;
+    if (c.bank > 0) mon.bankIn += c.bank; else mon.bankOut -= c.bank;
+  });
+  const tt = (S.money && S.money.t) || {};
+  const open = { cash: (tt.cash || 0) - after.cash, bank: (tt.bank || 0) - after.bank };
+  const close = { cash: open.cash + mon.cashIn - mon.cashOut, bank: open.bank + mon.bankIn - mon.bankOut };
+  const rows = inMonth.filter(e => e.account === 'cash' || e.account === 'bank');
+  const placeOf = e => e.type === 'transfer' ? (e.account === 'cash' ? t('cashToBank') : t('bankToCash')) : t(e.account);
+  el.innerHTML = `<table class="sched cbsum"><thead><tr><th></th><th>${t('cash')}</th><th>${t('bank')}</th></tr></thead><tbody>
+      <tr><td>${t('openingLine')}</td><td>${F.money(open.cash)}</td><td>${F.money(open.bank)}</td></tr>
+      <tr><td>${t('moneyIn')}</td><td>${F.money(mon.cashIn)}</td><td>${F.money(mon.bankIn)}</td></tr>
+      <tr><td>${t('moneyOut')}</td><td>${F.money(mon.cashOut)}</td><td>${F.money(mon.bankOut)}</td></tr>
+      <tr class="tot"><td>${t('closingLine')}</td><td>${F.money(close.cash)}</td><td>${F.money(close.bank)}</td></tr></tbody></table>
+    <p class="muted small">${t('cashbookCurrency', { cur: esc(S.settings.currency) })}</p>
+    ${canRecord() ? `<div class="btnrow"><a class="btn primary" href="#/cashentry/income">${t('moneyIn')}</a><a class="btn primary" href="#/cashentry/expense">${t('moneyOut')}</a></div>
+      <a class="btn block" href="#/cashentry/transfer">${t('moveMoney')}</a>` : ''}
+    ${isStaff() ? `<a class="btn block" href="#/monthcheck">${t('monthCheckTitle')}</a>` : ''}
+    <h2>${t('entriesThisMonth', { n: rows.length })}</h2>
+    <ul class="list">${rows.length ? rows.map(e => entryRow(e, `<small class="muted">${esc(placeOf(e))}${e.bankRef ? ' · ' + t('refShort') + ' ' + esc(e.bankRef) : ''}</small>`)).join('') : `<li class="empty">${t('noEntries')}</li>`}</ul>`;
+}
+
+function cashEntryForm(kind) {
+  if (!canRecord()) return go('home');
+  if (!['income', 'expense', 'transfer'].includes(kind)) return go('cashbook');
+  const st = S.settings, acct = localStorage.getItem('tb.acct') === 'bank' ? 'bank' : 'cash';
+  const limitNote = kind !== 'expense' ? '' : st.expenseLimit > 0 ? t('expenseLimitNote', { amount: F.money(st.expenseLimit) }) : t('expenseAllApproval');
+  view(`<section class="card"><h1>${t('title_' + kind)}</h1><div id="errs"></div>
+    ${kind === 'transfer' ? field(t('direction'), seg('acct', [['cash', t('cashToBank')], ['bank', t('bankToCash')]], 'cash'))
+      : field(t('categoryLabel'), `<select id="e-cat">${cats(kind === 'income' ? 'in' : 'out').map(c => opt(c.id, c.label, '')).join('')}</select>`)}
+    ${field(t('amountIn', { cur: esc(st.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off">`)}
+    ${kind === 'transfer' ? '' : field(kind === 'expense' ? t('paidFrom') : t('paidInto'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], acct))}
+    <div id="bankref"${kind === 'transfer' || acct === 'bank' ? '' : ' hidden'}>${field(t('bankRef'), `<input id="e-ref" maxlength="60">`)}</div>
+    ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
+    ${field(kind === 'expense' ? t('whatFor') : t('noteOptional'), `<input id="e-note" maxlength="120">`)}
+    ${limitNote ? `<p class="muted">${limitNote}</p>` : ''}
+    <div class="btnrow"><button class="btn primary big" id="save">${t('save')}</button><a class="btn" href="#/cashbook">${t('cancel')}</a></div></section>`);
+  if (kind !== 'transfer') $$('input[name="acct"]').forEach(x => { x.onchange = () => { $('#bankref').hidden = segVal('acct') !== 'bank'; }; });
+  $('#save').onclick = () => {
+    const errs = [], amount = F.parseMoney($('#e-amount').value, st.decimals);
+    if (!(amount > 0)) errs.push(t('errAmountPositive'));
+    const date = $('#e-date').value;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > F.today()) errs.push(t('errDate'));
+    const note = $('#e-note').value.trim();
+    if (kind === 'expense' && !note) errs.push(t('errWhatFor'));
+    if (showErrs(errs)) return;
+    const account = segVal('acct');
+    const bal = ((S.money && S.money.t) || {})[account] || 0;
+    if (kind !== 'income' && amount > bal && !confirm(t('warnOverBalance', { where: t(account), bal: F.money(bal) }))) return;
+    if (kind !== 'transfer') localStorage.setItem('tb.acct', account);
+    const status = kind === 'expense' && !(st.expenseLimit > 0 && amount <= st.expenseLimit) ? 'pending' : 'approved';
+    const e = baseEntry(kind, { category: kind === 'transfer' ? null : $('#e-cat').value, amount, account,
+      bankRef: (kind === 'transfer' || account === 'bank') ? $('#e-ref').value.trim() : '', date, note, status });
+    const b = writeBatch(db);
+    lockCurrency(b);
+    b.set(doc(db, 'entries', e.receiptNo), e);
+    if (status === 'approved') applyMoney(b, e, 1);
+    addLog(b, 'entry_' + kind, `${e.receiptNo} ${typeLabel(e)} ${F.money(amount)}`);
+    commit(b, status === 'pending' ? t('sentForApproval') : t('saved'));
+    S.lastReceipt = { ...e, createdAt: null };
+    go('receipt/' + e.receiptNo);
+  };
+}
+
+// ---------- month-end check ----------
+async function monthCheck() {
+  if (!isStaff()) return go('home');
+  if (!S.money) return view(loadingHtml());
+  const st = S.settings, tt = S.money.t || {};
+  view(`<section class="card"><h1>${t('monthCheckTitle')}</h1><p>${t('monthCheckIntro')}</p><div id="errs"></div>
+    <dl class="dl"><dt>${t('appCash')}</dt><dd>${F.money(tt.cash || 0)}</dd><dt>${t('appBank')}</dt><dd>${F.money(tt.bank || 0)}</dd></dl>
+    ${field(t('actualCash', { cur: esc(st.currency) }), `<input id="mc-cash" inputmode="decimal" autocomplete="off">`)}
+    ${field(t('actualBank', { cur: esc(st.currency) }), `<input id="mc-bank" inputmode="decimal" autocomplete="off">`)}
+    <div id="mc-diff"></div>
+    ${field(t('noteOptional'), `<input id="mc-note" maxlength="200">`)}
+    <button class="btn primary big block" id="mc-save">${t('saveCheck')}</button></section>
+    <section class="card"><h2>${t('pastChecks')}</h2><ul class="list" id="mc-list"><li class="empty">${t('loading')}</li></ul></section>`);
+  const read = () => ({ c: F.parseMoney($('#mc-cash').value, st.decimals), b: F.parseMoney($('#mc-bank').value, st.decimals) });
+  const diffText = (d, where) => d === 0 ? `<p class="ok">${t('diffNone', { where })}</p>`
+    : `<p class="warn">${t(d > 0 ? 'diffMore' : 'diffLess', { where, amount: F.money(Math.abs(d)) })}</p>`;
+  const show = () => {
+    const v = read();
+    $('#mc-diff').innerHTML = (Number.isNaN(v.c) ? '' : diffText(v.c - (tt.cash || 0), t('cash'))) + (Number.isNaN(v.b) ? '' : diffText(v.b - (tt.bank || 0), t('bank')));
+  };
+  $('#mc-cash').oninput = show; $('#mc-bank').oninput = show;
+  $('#mc-save').onclick = () => {
+    const v = read();
+    if (Number.isNaN(v.c) || Number.isNaN(v.b)) return showErrs([t('errBothAmounts')]);
+    const ref = doc(collection(db, 'checks'));
+    const b = writeBatch(db);
+    const rec = { month: F.today().slice(0, 7), date: F.today(), appCash: tt.cash || 0, appBank: tt.bank || 0, actualCash: v.c, actualBank: v.b,
+      diffCash: v.c - (tt.cash || 0), diffBank: v.b - (tt.bank || 0), note: $('#mc-note').value.trim(), by: S.email, byName: S.access.name || S.email, at: serverTimestamp() };
+    b.set(ref, rec);
+    addLog(b, 'monthCheck', `${t('cash')} ${F.money(rec.diffCash)}, ${t('bank')} ${F.money(rec.diffBank)}`);
+    commit(b, t('saved'));
+    go('cashbook');
+  };
+  try {
+    const s = await getDocs(query(collection(db, 'checks'), orderBy('at', 'desc'), limit(12)));
+    const el = $('#mc-list'); if (!el) return;
+    el.innerHTML = s.docs.length ? s.docs.map(d => {
+      const c = d.data({ serverTimestamps: 'estimate' });
+      const ok = c.diffCash === 0 && c.diffBank === 0;
+      return `<li class="item"><div class="row-between"><strong>${F.fmtYMD(c.date)}</strong><span class="tag ${ok ? 'okt' : 'rej'}">${ok ? t('balanced') : t('notBalanced')}</span></div>
+        <small class="muted">${t('cash')}: ${F.money(c.actualCash)} (${F.money(c.diffCash)}) · ${t('bank')}: ${F.money(c.actualBank)} (${F.money(c.diffBank)}) · ${esc(c.byName)}</small>
+        ${c.note ? `<div class="muted">${esc(c.note)}</div>` : ''}</li>`;
+    }).join('') : `<li class="empty">${t('noChecks')}</li>`;
+  } catch (e) { const el = $('#mc-list'); if (el) el.innerHTML = `<li class="empty">${esc(friendlyError(e))}</li>`; }
+}
+
+// ---------- reports ----------
+function yearRange(y) {
+  const st = S.settings, start = `${y}-${String(st.yearStartMonth).padStart(2, '0')}-01`;
+  return [start, F.addDays(F.addPeriods(start, 12, 'months'), -1)];
+}
+function reports() {
+  if (!canReadAll()) return go('home');
+  const today = F.today(), y = F.yearLabelFor(today, S.settings.yearStartMonth);
+  const lastMonthStart = F.addPeriods(today.slice(0, 7) + '-01', -1, 'months');
+  const presets = {
+    thisMonth: [today.slice(0, 7) + '-01', today],
+    lastMonth: [lastMonthStart, F.addDays(today.slice(0, 7) + '-01', -1)],
+    thisYear: [yearRange(y)[0], today],
+    lastYear: yearRange(y - 1)
+  };
+  const members = indexRows();
+  view(`<section class="card noprint"><h1>${t('navReports')}</h1>
+    ${field(t('periodLabel'), `<select id="r-p">${Object.keys(presets).map(k => opt(k, t('period_' + k), 'thisMonth')).join('')}${opt('custom', t('period_custom'), '')}</select>`)}
+    <div id="r-custom" hidden><div class="btnrow">${field(t('fromDate'), `<input id="r-from" type="date" value="${presets.thisMonth[0]}">`)}${field(t('toDate'), `<input id="r-to" type="date" value="${today}">`)}</div></div>
+    <button class="btn primary big block" id="r-go">${t('showReport')}</button></section>
+    <div id="rep"></div>
+    <section class="card noprint"><h2>${t('memberStatement')}</h2>
+      ${field(t('memberLabel'), `<select id="r-m">${members.map(r => opt(r.id, `${r.name} (${F.memberNo(r.id)})`, '')).join('')}</select>`)}
+      <div class="btnrow"><button class="btn" id="r-mview">${t('openPassbook')}</button><button class="btn" id="r-mcsv">${t('downloadCsv')}</button></div></section>`);
+  $('#r-p').onchange = () => { $('#r-custom').hidden = $('#r-p').value !== 'custom'; };
+  $('#r-go').onclick = () => {
+    const k = $('#r-p').value;
+    const [from, to] = k === 'custom' ? [$('#r-from').value, $('#r-to').value] : presets[k];
+    if (!from || !to || from > to) return toast(t('errPeriod'));
+    buildReport(from, to);
+  };
+  $('#r-mview').onclick = () => { const id = $('#r-m').value; if (id) go('member/' + id); };
+  $('#r-mcsv').onclick = () => { const id = $('#r-m').value; if (id) memberStatementCSV(id); };
+}
+
+async function buildReport(from, to) {
+  const el = $('#rep'); el.innerHTML = loadingHtml();
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), where('date', '>=', from), where('date', '<=', to), orderBy('date'), limit(5000))); }
+  catch (e) { el.innerHTML = errBox(e); return; }
+  const st = S.settings, list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' }));
+  const R = { contrib: 0, shares: 0, fees: {}, interest: 0, income: {}, expense: {}, withdrawals: 0, disbursed: 0, repayments: 0, opening: 0, openingCash: 0, writtenOff: 0, months: {} };
+  const add = (o, k, v) => { o[k] = (o[k] || 0) + v; };
+  let netCash = 0, netBank = 0;
+  for (const e of list) {
+    if (e.status !== 'approved') continue;
+    const rev = e.type === 'reversal', sign = rev ? -1 : 1, type = rev ? e.origType : e.type, a = e.amount * sign;
+    const M = R.months[e.date.slice(0, 7)] = R.months[e.date.slice(0, 7)] || { contrib: 0, repay: 0, lent: 0, income: 0, expense: 0, net: 0 };
+    switch (type) {
+      case 'contribution': if (e.category === 'shares') R.shares += a; else { R.contrib += a; } M.contrib += a; break;
+      case 'payment': add(R.fees, e.category, a); M.income += a; break;
+      case 'income': add(R.income, e.category, a); M.income += a; break;
+      case 'expense': add(R.expense, e.category, a); M.expense += a; break;
+      case 'withdrawal': R.withdrawals += a; break;
+      case 'disbursement': { R.disbursed += a; const i = (e.interest || 0) * sign; R.interest += i; M.income += i; M.lent += a; break; }
+      case 'repayment': R.repayments += a; M.repay += a; break;
+      case 'writeoff': R.writtenOff += a; break;
+      case 'opening': R.opening += a; break;
+      case 'openingCash': R.openingCash += a; break;
+      default: break;
+    }
+    const c = cashEffect(e); netCash += c.cash; netBank += c.bank; M.net += c.cash + c.bank;
+  }
+  const sum = o => Object.values(o).reduce((x, y) => x + y, 0);
+  const feesTot = sum(R.fees), otherTot = sum(R.income), expTot = sum(R.expense);
+  const incomeTot = R.interest + feesTot + otherTot, surplus = incomeTot - expTot;
+  const row = (label, v, cls = '') => `<tr class="${cls}"><td>${esc(label)}</td><td>${F.money(v)}</td></tr>`;
+  const catRows = (o, labelFn) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => row(labelFn(k), v)).join('');
+  const tt = (S.money && S.money.t) || {};
+  const months = Object.keys(R.months).sort();
+  const bal = indexRows().map(r => ({ ...r, b: (S.money && S.money.b && S.money.b[r.id]) || {} }));
+  const periodText = `${F.fmtYMD(from)} – ${F.fmtYMD(to)}`;
+  el.innerHTML = `<section class="card report">
+    <div class="rhead"><h1>${esc(st.name)}</h1><p><strong>${t('reportTitle')}</strong> · ${periodText}</p>
+    <p class="muted">${t('allAmountsIn', { cur: esc(st.currency), sym: esc(st.currencySymbol) })} · ${t('printedOn', { date: F.fmtDateTime(new Date()) })}</p></div>
+    <div class="btnrow noprint"><button class="btn" id="r-print">${t('print')}</button><button class="btn" id="r-csv1">${t('csvEntries')}</button>
+      <button class="btn" id="r-csv2">${t('csvBalances')}</button><button class="btn" id="r-csv3">${t('csvMonthly')}</button></div>
+
+    <h2>${t('repIncomeExp')}</h2><table class="rtable"><tbody>
+      <tr class="sub"><td colspan="2">${t('repIncome')}</td></tr>
+      ${row(t('repLoanInterest'), R.interest)}${catRows(R.fees, catLabel)}${catRows(R.income, catLabel)}
+      ${row(t('repTotalIncome'), incomeTot, 'tot')}
+      <tr class="sub"><td colspan="2">${t('repExpenditure')}</td></tr>
+      ${catRows(R.expense, catLabel) || row(t('repNone'), 0)}
+      ${row(t('repTotalExpenditure'), expTot, 'tot')}
+      ${row(surplus >= 0 ? t('repSurplus') : t('repDeficit'), Math.abs(surplus), 'grand')}</tbody></table>
+
+    <h2>${t('repCashFlow')}</h2><table class="rtable"><tbody>
+      <tr class="sub"><td colspan="2">${t('repReceived')}</td></tr>
+      ${row(t('repContributions'), R.contrib)}${st.shareCapital ? row(t('tileShares'), R.shares) : ''}
+      ${row(t('repRepayments'), R.repayments)}${row(t('repFeesFines'), feesTot)}${row(t('repOtherIncome'), otherTot)}
+      ${R.openingCash ? row(t('type_openingCash'), R.openingCash) : ''}
+      <tr class="sub"><td colspan="2">${t('repPaidOut')}</td></tr>
+      ${row(t('repWithdrawals'), R.withdrawals)}${row(t('repLoansPaidOut'), R.disbursed - R.interest)}${row(t('repExpenses'), expTot)}
+      ${row(t('repNetCash'), netCash, 'tot')}${row(t('repNetBank'), netBank, 'tot')}</tbody></table>
+    <p class="muted small">${t('repCashFlowNote')}</p>
+
+    <h2>${t('repPosition', { date: F.fmtYMD(F.today()) })}</h2><table class="rtable"><tbody>
+      ${row(t('tileSavings'), tt.savings || 0)}${st.shareCapital ? row(t('tileShares'), tt.shares || 0) : ''}
+      ${row(t('tileLoans'), tt.loansOut || 0)}${row(t('tileCashOnly'), tt.cash || 0)}${row(t('tileBank'), tt.bank || 0)}
+      ${tt.writtenOff ? row(t('repWrittenOffTotal'), tt.writtenOff) : ''}</tbody></table>
+
+    <h2>${t('repMonthly')}</h2>
+    ${months.length ? `<div class="scrollx"><table class="rtable wide"><thead><tr><th>${t('monthCol')}</th><th>${t('colContrib')}</th><th>${t('colRepay')}</th><th>${t('colLent')}</th><th>${t('colIncome')}</th><th>${t('colExpense')}</th><th>${t('colNet')}</th></tr></thead><tbody>
+      ${months.map(k => { const M = R.months[k]; return `<tr><td>${esc(monthLabel(k))}</td><td>${F.money(M.contrib)}</td><td>${F.money(M.repay)}</td><td>${F.money(M.lent)}</td><td>${F.money(M.income)}</td><td>${F.money(M.expense)}</td><td>${F.money(M.net)}</td></tr>`; }).join('')}
+      </tbody></table></div>` : `<p class="muted">${t('noEntries')}</p>`}
+
+    <h2>${t('repBalances')}</h2>
+    <div class="scrollx"><table class="rtable wide"><thead><tr><th>${t('memberLabel')}</th><th>${t('tileSavings')}</th>${st.shareCapital ? `<th>${t('tileShares')}</th>` : ''}<th>${t('feesPaid')}</th><th>${t('outstanding')}</th></tr></thead><tbody>
+      ${bal.map(r => `<tr><td>${esc(r.name)} <small class="muted">${F.memberNo(r.id)}</small></td><td>${F.money(r.b.s || 0)}</td>${st.shareCapital ? `<td>${F.money(r.b.sh || 0)}</td>` : ''}<td>${F.money(r.b.f || 0)}</td><td>${F.money(r.b.lo || 0)}</td></tr>`).join('')}
+      </tbody></table></div></section>`;
+
+  $('#r-print').onclick = () => window.print();
+  const cur = st.currency;
+  $('#r-csv1').onclick = () => downloadCSV(`thriftbox-entries-${from}-to-${to}.csv`, [
+    ['currency', 'date', 'receipt_no', 'type', 'category', 'member_id', 'member_name', 'status', 'amount', 'cash_in', 'cash_out', 'bank_in', 'bank_out', 'reference', 'note', 'recorded_by'],
+    ...list.map(e => {
+      const c = cashEffect(e);
+      return [cur, e.date, e.receiptNo, typeLabel(e), e.category ? catLabel(e.category) : '', e.memberId ? F.memberNo(e.memberId) : '', e.memberName || '', t('st_' + e.status),
+        major(e.amount), major(Math.max(c.cash, 0)), major(Math.max(-c.cash, 0)), major(Math.max(c.bank, 0)), major(Math.max(-c.bank, 0)), e.bankRef || '', e.note || '', e.createdByName || ''];
+    })]);
+  $('#r-csv2').onclick = () => downloadCSV(`thriftbox-member-balances-${F.today()}.csv`, [
+    ['currency', 'member_id', 'name', 'status', 'savings', ...(st.shareCapital ? ['share_capital'] : []), 'fees_paid', 'loan_outstanding'],
+    ...bal.map(r => [cur, F.memberNo(r.id), r.name, r.status, major(r.b.s), ...(st.shareCapital ? [major(r.b.sh)] : []), major(r.b.f), major(r.b.lo)])]);
+  $('#r-csv3').onclick = () => downloadCSV(`thriftbox-monthly-${from}-to-${to}.csv`, [
+    ['currency', 'month', 'contributions', 'loan_repayments', 'loans_paid_out', 'income', 'expenses', 'net_cash_and_bank'],
+    ...months.map(k => { const M = R.months[k]; return [cur, k, major(M.contrib), major(M.repay), major(M.lent), major(M.income), major(M.expense), major(M.net)]; })]);
+  el.scrollIntoView({ behavior: 'smooth' });
+}
+
+async function memberStatementCSV(id) {
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', id), limit(1000))); } catch (e) { return toast(friendlyError(e)); }
+  const ms = x => (x && x.toMillis ? x.toMillis() : 0);
+  const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt));
+  let sav = 0;
+  const rows = list.map(e => {
+    if (e.status === 'approved') {
+      const rev = e.type === 'reversal';
+      sav += moneyDelta(rev ? { ...e, type: e.origType, account: 'none' } : { ...e, account: 'none' }, rev ? -1 : 1).m.s || 0;
+    }
+    return [S.settings.currency, e.date, e.receiptNo, typeLabel(e), t('st_' + e.status), (signOf(e) < 0 ? '-' : '') + major(e.amount), major(sav), e.note || ''];
+  });
+  const r = indexRows().find(x => x.id === id);
+  downloadCSV(`thriftbox-statement-${F.memberNo(id)}.csv`, [['currency', 'date', 'receipt_no', 'details', 'status', 'amount', 'savings_balance', 'note'], ...rows]);
+  toast(t('statementDownloaded', { name: r ? r.name : id }));
+}
+
+// ---------- reminders (in-app only) ----------
+function nextDueDate(st, from) {
+  if (st.frequency === 'weekly') {
+    for (let i = 0; i < 7; i++) { const d = F.addDays(from, i); if (F.periodsDue(d, d, 'weekly', st.dueDay)) return d; }
+    return from;
+  }
+  let d = `${from.slice(0, 7)}-${String(st.dueDay).padStart(2, '0')}`;
+  return d < from ? F.addPeriods(d, 1, 'months') : d;
+}
+function reminders() {
+  if (role() === 'member') return myReminders();
+  if (!canReadAll()) return go('home');
+  if (!S.index || !S.money || !S.loanIndex) return view(loadingHtml());
+  const st = S.settings, today = F.today(), week = F.addDays(today, 7);
+  const owing = owingRows(), act = activeLoans();
+  const overdue = act.filter(r => r.st.overdue), soon = act.filter(r => !r.st.overdue && r.st.next && r.st.next.date <= week);
+  const nd = nextDueDate(st, today);
+  view(`<h1>${t('navReminders')}</h1>
+    <section class="card"><p><strong>${t('nextContribution', { date: F.fmtYMD(nd), amount: F.money(st.contributionAmount) })}</strong></p></section>
+    <h2>${t('overdueList')} (${overdue.length})</h2>
+    <ul class="list">${overdue.length ? overdue.map(r => loanRow(r, `<span class="out">${F.money(r.st.dueNow)}</span>`, t('overdueSince', { date: F.fmtYMD(r.st.next ? r.st.next.date : '') }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>
+    <h2>${t('dueSoon')} (${soon.length})</h2>
+    <ul class="list">${soon.length ? soon.map(r => loanRow(r, F.money(r.st.next.remaining), t('dueOn', { date: F.fmtYMD(r.st.next.date) }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>
+    <h2>${t('owingList')} (${owing.length})</h2>
+    <ul class="list">${owing.length ? owing.slice(0, 30).map(r => `<li><a href="#/member/${r.id}" class="erow"><span class="grow"><span>${esc(r.name)}</span><small>${t('periodsDue', { n: r.n })}</small></span><b class="amt out">${F.money(r.owe)}</b></a></li>`).join('')
+      + (owing.length > 30 ? `<li><a href="#/owing"><span>${t('seeAll')}</span></a></li>` : '') : `<li class="empty">${t('nobodyOwes')}</li>`}</ul>`);
+}
+async function myReminders() {
+  const mid = S.access.memberId, st = S.settings, today = F.today();
+  if (!mid) return view(`<section class="card"><p>${t('notLinkedYet')}</p></section>`);
+  view(loadingHtml());
+  let idx, es, ls;
+  try {
+    [idx, es, ls] = await Promise.all([getDoc(doc(db, 'summary', 'memberIndex')),
+      getDocs(query(collection(db, 'entries'), where('memberId', '==', mid), limit(1000))),
+      getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50)))]);
+  } catch (e) { return view(errBox(e)); }
+  const me = parseIdx(mid, (idx.exists() && idx.data().m && idx.data().m[mid]) || '');
+  let paid = 0;
+  es.docs.map(d => d.data()).filter(e => e.status === 'approved').forEach(e => {
+    const rev = e.type === 'reversal';
+    paid += moneyDelta(rev ? { ...e, type: e.origType, account: 'none' } : { ...e, account: 'none' }, rev ? -1 : 1).m.c || 0;
+  });
+  const ds = st.duesStart || duesStartDefault(st), start = me.joinDate && me.joinDate > ds ? me.joinDate : ds;
+  const amt = me.regular ?? st.contributionAmount, owe = F.periodsDue(start, today, st.frequency, st.dueDay) * amt - paid;
+  const L = ls.docs.map(d => d.data()).find(l => l.status === 'active' && l.disburseDate);
+  const lst = L ? loanState({ ...L, start: L.disburseDate }, L.repaid || 0) : null;
+  view(`<h1>${t('navReminders')}</h1>
+    <section class="card"><p>${t('nextContribution', { date: F.fmtYMD(nextDueDate(st, today)), amount: F.money(amt) })}</p>
+    ${owe > 0 ? `<p class="warn">${t('youOwe', { amount: F.money(owe) })}</p>` : `<p class="ok">${t('youAreUpToDate')}</p>`}</section>
+    ${lst ? `<section class="card"><h2>${t('navLoans')}</h2>
+      ${lst.dueNow > 0 ? `<p class="${lst.overdue ? 'warn' : ''}">${t(lst.overdue ? 'loanOverdueYou' : 'dueNowLine', { amount: F.money(lst.dueNow) })}</p>` : ''}
+      ${lst.next ? `<p>${t('nextDue')}: ${F.money(lst.next.remaining)} · ${F.fmtYMD(lst.next.date)}</p>` : ''}
+      <a class="btn block" href="#/loan/${esc(L.loanId)}">${t('openLoan')}</a></section>` : ''}`);
 }
