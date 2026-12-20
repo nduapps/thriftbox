@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// ThriftBox security rules — Phase 1 (setup, sign-in, roles, members).
+// ThriftBox security rules — Phase 2 (adds savings, receipts, approvals, import).
 // These rules are what really protect the data: the app screens only hide buttons.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -13,6 +13,8 @@ service cloud.firestore {
     function accessPath(e) { return /databases/$(database)/documents/access/$(e); }
     function settingsPath() { return /databases/$(database)/documents/society/settings; }
     function countersPath() { return /databases/$(database)/documents/summary/counters; }
+    function moneyPath() { return /databases/$(database)/documents/summary/money; }
+    function entryPath(no) { return /databases/$(database)/documents/entries/$(no); }
 
     function myAccess() { return get(accessPath(myEmail())).data; }
     function hasAccess() { return signedIn() && exists(accessPath(myEmail())) && myAccess().active == true; }
@@ -20,6 +22,7 @@ service cloud.firestore {
     function isAdmin() { return hasAccess() && role() == 'admin'; }
     function isStaff() { return hasAccess() && role() in ['admin', 'chairman', 'treasurer']; }
     function canRecord() { return hasAccess() && role() in ['admin', 'treasurer']; }
+    function isApprover() { return hasAccess() && role() in ['admin', 'chairman']; }
     function canReadAll() { return hasAccess() && role() in ['admin', 'chairman', 'treasurer', 'viewer']; }
     function isMyMember(id) { return hasAccess() && myAccess().memberId == id; }
 
@@ -65,6 +68,10 @@ service cloud.firestore {
         && (resource.data.currencyLocked == false || unchanged(['currency', 'currencySymbol', 'decimals', 'country', 'currencyLocked']))
         && adminsOk()
         && logged();
+      // The first money entry locks the currency for the year.
+      allow update: if canRecord()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currencyLocked'])
+        && request.resource.data.currencyLocked == true;
       allow delete: if false;
     }
 
@@ -118,11 +125,11 @@ service cloud.firestore {
     }
     match /members/{id} {
       allow read: if canReadAll() || isMyMember(id);
-      // New members get the next number from the counter, so IDs never repeat.
+      // New members take numbers from the counter, so IDs never repeat.
       allow create: if canRecord() && validMember()
         && id == 'M' + string(request.resource.data.no)
-        && request.resource.data.no == get(countersPath()).data.memberSeq + 1
-        && getAfter(countersPath()).data.memberSeq == request.resource.data.no
+        && request.resource.data.no > get(countersPath()).data.memberSeq
+        && request.resource.data.no <= getAfter(countersPath()).data.memberSeq
         && request.resource.data.version == 1
         && request.resource.data.createdBy == myEmail()
         && logged();
@@ -140,7 +147,6 @@ service cloud.firestore {
     match /memberContacts/{id} {
       allow read: if isStaff() || isMyMember(id);
       allow create, update: if canRecord()
-        && existsAfter(memberPath(id))
         && request.resource.data.keys().hasOnly(['email', 'phone', 'nokName', 'nokPhone', 'consent', 'updatedAt'])
         && request.resource.data.consent == true
         && phoneOk(request.resource.data.phone) && phoneOk(request.resource.data.nokPhone);
@@ -153,7 +159,7 @@ service cloud.firestore {
       allow create: if isFirstSetup() && request.resource.data.memberSeq == 0;
       allow update: if canRecord()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberSeq'])
-        && request.resource.data.memberSeq == resource.data.memberSeq + 1
+        && request.resource.data.memberSeq > resource.data.memberSeq
         && existsAfter(memberPath('M' + string(request.resource.data.memberSeq)));
       allow delete: if false;
     }
@@ -161,6 +167,78 @@ service cloud.firestore {
       allow read: if canReadAll();
       allow create: if isFirstSetup() && request.resource.data.m == {};
       allow update: if canRecord() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['m']);
+      allow delete: if false;
+    }
+
+    // ---------- money entries (receipts): never deleted ----------
+    function validEntry(no) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['receiptNo', 'type', 'category', 'origType', 'memberId', 'memberName', 'amount', 'account', 'bankRef',
+                               'date', 'year', 'note', 'status', 'reverses', 'createdBy', 'createdByName', 'createdAt'])
+        && d.receiptNo == no && no.matches('^TB-[A-Z0-9]{4}-[0-9]{5,}$')
+        && d.type in ['contribution', 'payment', 'withdrawal', 'reversal', 'opening', 'openingCash']
+        && d.amount is int && d.amount > 0
+        && d.account in ['cash', 'bank', 'none']
+        && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.year == getAfter(settingsPath()).data.currentYear
+        && d.createdBy == myEmail() && d.createdAt == request.time
+        && getAfter(settingsPath()).data.currencyLocked == true;
+    }
+    // A saved (approved) entry must update the running totals in the same step.
+    function moneyTied(no) { return getAfter(moneyPath()).data.lastEntry == no; }
+    function reversalOk() {
+      let d = request.resource.data;
+      let o = get(entryPath(d.reverses)).data;
+      return d.reverses is string && o.status == 'approved' && o.type != 'reversal'
+        && o.get('reversedBy', null) == null
+        && d.origType == o.type && d.amount == o.amount
+        && d.memberId == o.memberId && d.account == o.account;
+    }
+    function entryCreateOk(no) {
+      let d = request.resource.data;
+      return (d.type in ['contribution', 'payment'] && canRecord() && d.status == 'approved'
+                && d.memberId is string && d.account != 'none' && moneyTied(no))
+        || (d.type == 'withdrawal' && canRecord() && d.status == 'pending' && d.memberId is string && d.account != 'none')
+        || (d.type == 'reversal' && canRecord() && d.status == 'pending' && reversalOk())
+        || (d.type in ['opening', 'openingCash'] && isAdmin() && d.status == 'approved');
+    }
+    match /entries/{no} {
+      allow read: if canReadAll()
+        || (hasAccess() && myAccess().memberId != null && resource.data.memberId == myAccess().memberId);
+      allow create: if validEntry(no) && entryCreateOk(no);
+      // Approve or reject: only Chairman or Admin, and never the person who recorded it.
+      allow update: if isApprover()
+        && resource.data.status == 'pending'
+        && resource.data.createdBy != myEmail()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'approvedBy', 'approvedAt'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.approvedBy == myEmail()
+        && request.resource.data.approvedAt == request.time
+        && (request.resource.data.status == 'rejected'
+            || (moneyTied(no)
+                && (resource.data.type != 'reversal'
+                    || getAfter(entryPath(resource.data.reverses)).data.get('reversedBy', '') == no)));
+      // Mark the original entry as reversed, together with approving its reversal.
+      allow update: if isApprover()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reversedBy'])
+        && resource.data.get('reversedBy', null) == null
+        && getAfter(entryPath(request.resource.data.reversedBy)).data.status == 'approved'
+        && getAfter(entryPath(request.resource.data.reversedBy)).data.reverses == no;
+      allow delete: if false;
+    }
+
+    // Running totals: changes are only allowed together with a newly approved entry.
+    function moneyChangeOk() {
+      let e = request.resource.data.lastEntry;
+      return e is string
+        && (resource == null || e != resource.data.get('lastEntry', ''))
+        && existsAfter(entryPath(e))
+        && getAfter(entryPath(e)).data.status == 'approved'
+        && (!exists(entryPath(e)) || get(entryPath(e)).data.status == 'pending');
+    }
+    match /summary/money {
+      allow read: if canReadAll();
+      allow create, update: if (canRecord() || isApprover()) && moneyChangeOk();
       allow delete: if false;
     }
 

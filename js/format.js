@@ -120,3 +120,56 @@ export function phone(input, code) {
 
 // Member IDs are stored as M1, M2 ... and shown as M0001, M0002 ...
 export function memberNo(id) { return 'M' + String(id).slice(1).padStart(4, '0'); }
+
+// A Date -> "YYYY-MM-DD" in the society's time zone
+export function ymdOf(date) { const o = parts(date); return `${o.year}-${o.month}-${o.day}`; }
+
+// How many contribution due dates fall between start and end (inclusive).
+// freq 'weekly': dueDay 1-7 (Monday-Sunday). freq 'monthly': dueDay 1-28.
+export function periodsDue(start, end, freq, dueDay) {
+  if (!start || !end || start > end) return 0;
+  const toUTC = s => { const [y, m, d] = s.split('-').map(Number); return Date.UTC(y, m - 1, d); };
+  const s = toUTC(start), e = toUTC(end), DAY = 864e5;
+  if (freq === 'weekly') {
+    const dow = ((new Date(s).getUTCDay() + 6) % 7) + 1; // 1 = Monday
+    const first = s + ((dueDay - dow + 7) % 7) * DAY;
+    return first > e ? 0 : Math.floor((e - first) / (7 * DAY)) + 1;
+  }
+  const sd = new Date(s), ed = new Date(e);
+  let n = 0;
+  for (let y = sd.getUTCFullYear(), m = sd.getUTCMonth(); y < ed.getUTCFullYear() || (y === ed.getUTCFullYear() && m <= ed.getUTCMonth()); m === 11 ? (y++, m = 0) : m++) {
+    const due = Date.UTC(y, m, dueDay);
+    if (due >= s && due <= e) n++;
+  }
+  return n;
+}
+
+// Simple CSV reader (handles quotes, commas inside quotes, Windows line endings)
+export function parseCSV(text) {
+  const rows = []; let row = [], cell = '', q = false;
+  text = String(text).replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') q = false;
+      else cell += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      if (row.some(c => c.trim() !== '')) rows.push(row);
+      row = [];
+    } else cell += ch;
+  }
+  row.push(cell);
+  if (row.some(c => c.trim() !== '')) rows.push(row);
+  return rows;
+}
+export function toCSV(rows) {
+  return rows.map(r => r.map(c => {
+    const s = String(c ?? '');
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }).join(',')).join('\r\n');
+}

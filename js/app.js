@@ -3,7 +3,7 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/fireba
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, onSnapshot, getDoc, getDocs,
-  query, where, orderBy, limit, startAfter, runTransaction, writeBatch, serverTimestamp, waitForPendingWrites,
+  query, where, orderBy, limit, startAfter, runTransaction, writeBatch, serverTimestamp, waitForPendingWrites, increment,
   terminate, clearIndexedDbPersistence
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
@@ -11,7 +11,7 @@ import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '1.0 (Phase 1)';
+const APP_VERSION = '2.0.0 (Phase 2)';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -50,12 +50,13 @@ document.title = t('appName');
 $('#title').textContent = t('appName');
 
 // ---------- state ----------
-const S = { user: null, email: '', settings: null, access: null, index: null, subs: [], accessSub: null, indexSub: null, syncing: false, pendingReq: null, route: 'home' };
+const S = { user: null, email: '', settings: null, access: null, index: null, money: null, subs: [], accessSub: null, indexSub: null, moneySub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home' };
 const role = () => S.access?.role;
 const isAdmin = () => role() === 'admin';
 const isStaff = () => ['admin', 'chairman', 'treasurer'].includes(role());
 const canRecord = () => ['admin', 'treasurer'].includes(role());
 const canReadAll = () => ['admin', 'chairman', 'treasurer', 'viewer'].includes(role());
+const isApprover = () => ['admin', 'chairman'].includes(role());
 const canSeeLog = () => ['admin', 'chairman', 'viewer'].includes(role());
 
 // ---------- sync badge ----------
@@ -145,7 +146,7 @@ function watchAccess() {
     }
     const first = !S.access, roleChanged = S.access && (S.access.role !== d.role || S.access.memberId !== d.memberId);
     S.access = d;
-    if (canReadAll()) watchIndex(); else stopIndex();
+    if (canReadAll()) { watchIndex(); watchMoney(); } else stopIndex();
     if (first || roleChanged) route();
   }, showError);
 }
@@ -155,23 +156,44 @@ function watchAccess() {
 function watchIndex() {
   if (S.indexSub) return;
   S.indexSub = onSnapshot(doc(db, 'summary', 'memberIndex'), snap => {
+    const first = S.index == null;
     S.index = snap.exists() ? (snap.data().m || {}) : {};
-    if (S.route === 'home') route();
+    if (S.route === 'home' || (first && ['contribution', 'payment', 'withdrawal', 'owing', 'user-edit'].includes(S.route))) route();
     else if (S.route === 'members') memberList();
   }, () => {});
 }
-function stopIndex() { if (S.indexSub) S.indexSub(); S.indexSub = null; S.index = null; }
+function stopIndex() {
+  if (S.indexSub) S.indexSub(); S.indexSub = null; S.index = null;
+  if (S.moneySub) S.moneySub(); S.moneySub = null; S.money = null;
+}
+// Index values look like "Name|status|regularAmount|joinDate" (older ones only "Name|status").
+function parseIdx(id, v) {
+  const p = String(v).split('|');
+  return { id, name: p[0], status: p[1] || 'active', regular: p[2] ? Number(p[2]) : null, joinDate: p[3] || '' };
+}
+const idxValue = (name, status, regular, joinDate) => [name, status, regular == null ? '' : regular, joinDate || ''].join('|');
 function indexRows() {
-  return Object.entries(S.index || {}).map(([id, v]) => {
-    const i = v.lastIndexOf('|');
-    return { id, name: v.slice(0, i), status: v.slice(i + 1) };
-  }).sort((a, b) => a.name.localeCompare(b.name));
+  return Object.entries(S.index || {}).map(([id, v]) => parseIdx(id, v)).sort((a, b) => a.name.localeCompare(b.name));
+}
+// Running totals: one small document with society totals (t) and each member's balances (b).
+function watchMoney() {
+  if (S.moneySub) return;
+  S.moneySub = onSnapshot(doc(db, 'summary', 'money'), snap => {
+    const first = S.money == null;
+    S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
+    if (['home', 'owing'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal'].includes(S.route))) route();
+    else if (S.route === 'savings') savingsTotals();
+  }, () => {});
 }
 
 // ---------- routing ----------
 const ROUTES = {
   home, members, member: memberView, 'member-new': () => memberForm(null), 'member-edit': memberForm,
-  more, settings: settingsScreen, users, 'user-edit': userEdit, requests, log: logScreen
+  more, settings: settingsScreen, users, 'user-edit': userEdit, requests, log: logScreen,
+  savings, contribution: id => id ? moneyForm('contribution', id) : picker('contribution'),
+  payment: id => id ? moneyForm('payment', id) : picker('payment'),
+  withdrawal: id => id ? moneyForm('withdrawal', id) : picker('withdrawal'),
+  receipt: receiptView, approvals, owing, import: importScreen
 };
 function route() {
   if (!S.access) return;
@@ -186,12 +208,14 @@ addEventListener('hashchange', route);
 const ICON = {
   home: '<svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v10h-6v-6H9v6H3z"/></svg>',
   members: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M1 21c0-4 4-7 8-7s8 3 8 7z"/><circle cx="18" cy="9" r="3"/><path d="M17 14c3 0 6 2 6 6h-5"/></svg>',
+  savings: '<svg viewBox="0 0 24 24"><path d="M3 8h18v12H3z" opacity=".35"/><path d="M3 6h14v2H3zM16 12h5v4h-5z"/><circle cx="12" cy="4" r="2.5"/></svg>',
   more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/></svg>'
 };
 function showNav(r) {
-  const items = role() === 'member' ? [['home', 'navHome'], ['more', 'navMore']] : [['home', 'navHome'], ['members', 'navMembers'], ['more', 'navMore']];
+  const items = role() === 'member' ? [['home', 'navHome'], ['more', 'navMore']] : [['home', 'navHome'], ['members', 'navMembers'], ['savings', 'navSavings'], ['more', 'navMore']];
   const el = $('#nav'); el.hidden = false;
-  const on = k => r === k || (k === 'members' && r.startsWith('member')) || (k === 'more' && ['settings', 'users', 'user-edit', 'requests', 'log'].includes(r));
+  const on = k => r === k || (k === 'members' && r.startsWith('member')) || (k === 'more' && ['settings', 'users', 'user-edit', 'requests', 'log', 'import'].includes(r))
+    || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -262,6 +286,10 @@ function defaultSettings() {
     interestBp: 0, ratePeriod: 'month', termUnit: 'months', loanMultiple: 2, expenseLimit: 0, shareCapital: false, yearStartMonth: 1
   };
 }
+function duesStartDefault(s) {
+  const c = s && s.createdAt && s.createdAt.toDate ? s.createdAt.toDate() : new Date();
+  return F.ymdOf(c);
+}
 function countryName(code) {
   try { return new Intl.DisplayNames([L._locale], { type: 'region' }).of(code); } catch (e) { return code; }
 }
@@ -302,6 +330,7 @@ function settingsForm(isNew) {
     ${field(t('setContribution'), `<input id="s-contributionAmount" inputmode="decimal" value="${F.toInput(s.contributionAmount, dec)}">`)}
     ${field(t('setFrequency'), `<select id="s-frequency">${opt('weekly', t('weekly'), s.frequency)}${opt('monthly', t('monthly'), s.frequency)}</select>`)}
     ${field(t('setDueDay'), `<select id="s-dueDay">${dueDayOptions(s.frequency, s.dueDay)}</select>`, t('dueDayHint'))}
+    ${field(t('setDuesStart'), `<input id="s-duesStart" type="date" value="${esc(s.duesStart || duesStartDefault(s))}">`, t('duesStartHint'))}
     ${field(t('setShareCapital'), `<span class="chk"><input type="checkbox" id="s-shareCapital"${s.shareCapital ? ' checked' : ''}> ${t('shareCapitalHint')}</span>`)}
     <h2>${t('secLoans')}</h2>
     ${field(t('setInterest'), `<input id="s-interestRate" inputmode="decimal" value="${F.percentInput(s.interestBp)}">`, t('interestHint'))}
@@ -347,6 +376,8 @@ function readSettings() {
   if (Number.isNaN(d.contributionAmount)) errs.push(t('errAmount', { field: t('setContribution') }));
   d.frequency = g('frequency'); d.dueDay = parseInt(g('dueDay'), 10);
   d.shareCapital = $('#s-shareCapital').checked;
+  d.duesStart = g('duesStart');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.duesStart)) errs.push(t('errDuesStart'));
   d.interestBp = F.parsePercent(g('interestRate') || '0');
   if (Number.isNaN(d.interestBp)) errs.push(t('errRate'));
   d.ratePeriod = g('ratePeriod'); d.termUnit = g('termUnit');
@@ -405,11 +436,14 @@ function home() {
     if (S.access.memberId) return memberView(S.access.memberId);
     return view(`<section class="card"><p>${t('notLinkedYet')}</p></section>`);
   }
-  const count = S.index ? Object.values(S.index).filter(v => v.endsWith('|active')).length : null;
+  const count = S.index ? indexRows().filter(r => r.status === 'active').length : null;
+  const tt = S.money ? (S.money.t || {}) : null;
+  const m = v => tt ? F.money(v || 0) : '…';
   const tiles = [['tileMembers', count == null ? '…' : String(count), '#/members'],
-    ['tileSavings'], ['tileLoans'], ['tileRepayments'], ['tileCash'], ['tileOverdue']];
-  view(`<section class="tiles">${tiles.map(([k, v, href]) => href
-    ? `<a class="tile" href="${href}"><span class="num">${v}</span><span class="lbl">${t(k)}</span></a>`
+    ['tileSavings', m(tt && tt.savings), '#/savings'], ['tileLoans'], ['tileRepayments'],
+    ['tileCash', m(tt && tt.cash), '#/savings', tt ? t('bankLine', { amount: F.money(tt.bank || 0) }) : ''], ['tileOverdue']];
+  view(`<section class="tiles">${tiles.map(([k, v, href, sub]) => href
+    ? `<a class="tile" href="${href}"><span class="num">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
     : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>`);
 }
 
@@ -456,7 +490,10 @@ async function memberView(id) {
   view(`<section class="card"><h1>${esc(d.name)}</h1>
     <dl class="dl">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
     ${canRecord() ? `<a class="btn primary block" href="#/member-edit/${id}">${t('edit')}</a>` : ''}</section>
-    <section class="card"><h2>${t('passbook')}</h2><p class="muted">${t('passbookLater')}</p></section>`);
+    <section class="card" id="pbcard"><div class="row-between"><h2>${t('passbook')}</h2>
+      <button class="btn small" id="pbprint">${t('print')}</button></div><div id="passbook">${loadingHtml()}</div></section>`);
+  $('#pbprint').onclick = () => window.print();
+  loadPassbook(id);
 }
 
 async function memberForm(id) {
@@ -515,7 +552,7 @@ async function saveMember(id, d, c) {
     const logId = addLog(b, 'memberChanged', `${F.memberNo(id)} ${name}`);
     b.update(doc(db, 'members', id), { name, status, joinDate, regularAmount, version: (d.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
     b.set(doc(db, 'memberContacts', id), contact);
-    b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: name + '|' + status });
+    b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: idxValue(name, status, regularAmount, joinDate) });
     commit(b, t('saved'));
     return go('member/' + id);
   }
@@ -537,7 +574,7 @@ async function saveMember(id, d, c) {
       tx.set(doc(db, 'members', mid), { no, name, status: 'active', joinDate, regularAmount, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
       tx.set(doc(db, 'memberContacts', mid), contact);
       tx.update(cref, { memberSeq: no });
-      tx.update(doc(db, 'summary', 'memberIndex'), { ['m.' + mid]: name + '|active' });
+      tx.update(doc(db, 'summary', 'memberIndex'), { ['m.' + mid]: idxValue(name, 'active', regularAmount, joinDate) });
       if (aref) {
         if (!acc.exists()) tx.set(aref, { email, name, role: 'member', memberId: mid, active: true, logId, updatedAt: serverTimestamp() });
         else if (!acc.data().memberId) tx.update(aref, { memberId: mid, logId, updatedAt: serverTimestamp() });
@@ -555,7 +592,8 @@ async function saveMember(id, d, c) {
 // ---------- more ----------
 function more() {
   const items = [];
-  if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests']);
+  if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['import', 'navImport']);
+  if (isApprover()) items.push(['approvals', 'navApprovals']);
   if (canSeeLog()) items.push(['log', 'navLog']);
   view(`<section class="card"><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p></section>
     ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}</span></a></li>`).join('')}</ul>` : ''}
@@ -691,4 +729,521 @@ async function loadLog() {
   }).join(''));
   if (s.docs.length) logCursor = s.docs[s.docs.length - 1];
   $('#lmore').hidden = s.docs.length < 30;
+}
+
+// =====================================================================
+// PHASE 2: savings, receipts, approvals, passbook, owing list, import
+// =====================================================================
+const PAY_CATS = ['entranceFee', 'fine', 'levy', 'other'];
+
+// ---------- receipt numbers: TB-<device code>-<number>, safe offline ----------
+function deviceCode() {
+  let c = localStorage.getItem('tb.dev');
+  if (!/^[A-Z0-9]{4}$/.test(c || '')) {
+    const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const r = crypto.getRandomValues(new Uint8Array(4));
+    c = Array.from(r, x => A[x % A.length]).join('');
+    localStorage.setItem('tb.dev', c);
+    localStorage.setItem('tb.seq', '0');
+  }
+  return c;
+}
+function nextReceipt() {
+  const c = deviceCode();
+  const n = (parseInt(localStorage.getItem('tb.seq') || '0', 10) || 0) + 1;
+  localStorage.setItem('tb.seq', String(n));
+  return `TB-${c}-${String(n).padStart(5, '0')}`;
+}
+
+function baseEntry(type, f) {
+  return {
+    receiptNo: nextReceipt(), type, category: f.category || null, origType: f.origType || null,
+    memberId: f.memberId || null, memberName: f.memberName || null, amount: f.amount,
+    account: f.account || 'none', bankRef: f.bankRef || '', date: f.date, year: S.settings.currentYear,
+    note: f.note || '', status: f.status, reverses: f.reverses || null,
+    createdBy: S.email, createdByName: (S.access && S.access.name) || S.email, createdAt: serverTimestamp()
+  };
+}
+
+// What an entry does to the totals (t) and to the member's balances (m).
+function moneyDelta(e, sign) {
+  const a = e.amount * sign, tt = {}, m = {};
+  switch (e.type) {
+    case 'contribution':
+    case 'opening':
+      if (e.category === 'shares') { tt.shares = a; m.sh = a; }
+      else { tt.savings = a; m.s = a; if (e.type === 'contribution') m.c = a; }
+      break;
+    case 'payment': tt.fees = a; m.f = a; break;
+    case 'withdrawal': tt.savings = -a; m.s = -a; tt.withdrawals = a; break;
+    default: break; // openingCash: cash/bank only
+  }
+  if (e.account === 'cash' || e.account === 'bank') tt[e.account] = e.type === 'withdrawal' ? -a : a;
+  return { tt, m };
+}
+function addMoney(acc, e, sign) { // add an entry's effect into a plain {t,b} object
+  const { tt, m } = moneyDelta(e, sign);
+  for (const k in tt) acc.t[k] = (acc.t[k] || 0) + tt[k];
+  if (e.memberId && Object.keys(m).length) {
+    const b = acc.b[e.memberId] = acc.b[e.memberId] || {};
+    for (const k in m) b[k] = (b[k] || 0) + m[k];
+  }
+}
+function writeMoney(w, acc, lastEntry, lastPaid) {
+  const data = { lastEntry, t: {}, b: {} };
+  for (const k in acc.t) data.t[k] = increment(acc.t[k]);
+  for (const id in acc.b) {
+    data.b[id] = {};
+    for (const k in acc.b[id]) data.b[id][k] = increment(acc.b[id][k]);
+  }
+  if (lastPaid) (data.b[lastPaid.id] = data.b[lastPaid.id] || {}).l = lastPaid.value;
+  w.set(doc(db, 'summary', 'money'), data, { merge: true });
+}
+function applyMoney(w, e, sign, lastEntry) {
+  const acc = { t: {}, b: {} };
+  addMoney(acc, e, sign);
+  const lastPaid = e.type === 'contribution' && sign > 0 && e.memberId ? { id: e.memberId, value: `${e.date}|${e.amount}` } : null;
+  writeMoney(w, acc, lastEntry || e.receiptNo, lastPaid);
+}
+function lockCurrency(w) {
+  if (!S.settings.currencyLocked) w.update(doc(db, 'society', 'settings'), { currencyLocked: true });
+}
+
+const typeLabel = e => e.type === 'contribution' ? t(e.category === 'shares' ? 'type_shares' : 'type_contribution')
+  : e.type === 'payment' ? t('cat_' + e.category)
+  : e.type === 'opening' ? t(e.category === 'shares' ? 'type_openingShares' : 'type_opening')
+  : t('type_' + e.type);
+const signOf = e => (e.type === 'withdrawal' || e.type === 'reversal') ? -1 : 1;
+const statusTag = e => e.status === 'pending' ? `<span class="tag pend">${t('st_pending')}</span>`
+  : e.status === 'rejected' ? `<span class="tag rej">${t('st_rejected')}</span>`
+  : e.reversedBy ? `<span class="tag rej">${t('st_reversed')}</span>` : '';
+
+// ---------- segmented buttons (Cash / Bank etc.) ----------
+const seg = (name, options, sel) => `<div class="seg">${options.map(([v, l]) =>
+  `<label><input type="radio" name="${name}" value="${v}"${v === sel ? ' checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
+const segVal = name => document.querySelector(`input[name="${name}"]:checked`)?.value;
+
+// ---------- savings page ----------
+let entriesCursor = null;
+function savings() {
+  if (!canReadAll()) return go('home');
+  view(`<section class="tiles" id="totals"></section>
+    ${canRecord() ? `<div class="stack"><a class="btn primary big block" href="#/contribution">${t('recordContribution')}</a>
+      <div class="btnrow"><a class="btn" href="#/payment">${t('recordPayment')}</a><a class="btn" href="#/withdrawal">${t('recordWithdrawal')}</a></div></div>` : ''}
+    <ul class="list"><li><a href="#/owing"><span>${t('owingList')}</span><small id="owingSum">…</small></a></li>
+      <li><a href="#/approvals"><span>${t('pendingList')}</span><small id="pendSum">…</small></a></li></ul>
+    <h2>${t('recentEntries')}</h2><ul id="elist" class="list"></ul>
+    <button id="emore" class="btn block" hidden>${t('loadMore')}</button>`);
+  savingsTotals();
+  entriesCursor = null;
+  $('#emore').onclick = loadEntries;
+  loadEntries();
+  getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50)))
+    .then(s => { const el = $('#pendSum'); if (el) el.textContent = t('pendingCount', { n: s.size }); })
+    .catch(() => { const el = $('#pendSum'); if (el) el.textContent = ''; });
+}
+function savingsTotals() {
+  const el = $('#totals'); if (!el) return;
+  const tt = (S.money && S.money.t) || {};
+  const tiles = [['tileSavings', tt.savings], ...(S.settings.shareCapital ? [['tileShares', tt.shares]] : []),
+    ['tileFees', tt.fees], ['tileCashOnly', tt.cash], ['tileBank', tt.bank]];
+  el.innerHTML = tiles.map(([k, v]) => `<div class="tile"><span class="num sm">${S.money ? F.money(v || 0) : '…'}</span><span class="lbl">${t(k)}</span></div>`).join('');
+  const rows = owingRows(), total = rows.reduce((a, r) => a + r.owe, 0);
+  const os = $('#owingSum'); if (os) os.textContent = rows.length ? t('owingSummary', { n: rows.length, amount: F.money(total) }) : t('nobodyOwes');
+}
+async function loadEntries() {
+  const cons = [orderBy('createdAt', 'desc'), ...(entriesCursor ? [startAfter(entriesCursor)] : []), limit(20)];
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
+  const el = $('#elist'); if (!el) return;
+  if (!s.docs.length && !entriesCursor) el.innerHTML = `<li class="empty">${t('noEntries')}</li>`;
+  el.insertAdjacentHTML('beforeend', s.docs.map(d => entryRow(d.data({ serverTimestamps: 'estimate' }))).join(''));
+  if (s.docs.length) entriesCursor = s.docs[s.docs.length - 1];
+  $('#emore').hidden = s.docs.length < 20;
+}
+function entryRow(e, extra = '', showName = true) {
+  return `<li><a href="#/receipt/${esc(e.receiptNo)}" class="erow"><span class="grow"><span>${esc(typeLabel(e))}${showName && e.memberName ? ' · ' + esc(e.memberName) : ''}</span>
+    <small>${F.fmtYMD(e.date)} · ${esc(e.receiptNo)} ${statusTag(e)}</small>${extra}</span>
+    <b class="amt ${signOf(e) < 0 ? 'out' : ''}">${signOf(e) < 0 ? '−' : ''}${F.money(e.amount)}</b></a></li>`;
+}
+
+// ---------- choose a member, then record ----------
+function picker(kind) {
+  if (!canRecord()) return go('home');
+  view(`<h1>${t('pickTitle_' + kind)}</h1>
+    <input id="q" type="search" placeholder="${t('searchMembers')}" autocomplete="off">
+    <ul id="list" class="list mt"></ul>`);
+  const draw = () => {
+    const q = $('#q').value.toLowerCase().trim();
+    const rows = indexRows().filter(r => r.status === 'active' && (!q || r.name.toLowerCase().includes(q) || F.memberNo(r.id).toLowerCase().includes(q))).slice(0, 80);
+    $('#list').innerHTML = rows.length ? rows.map(r => `<li><a href="#/${kind}/${r.id}"><span>${esc(r.name)}</span><small>${F.memberNo(r.id)}</small></a></li>`).join('')
+      : `<li class="empty">${t('noMembers')}</li>`;
+  };
+  $('#q').oninput = draw;
+  draw();
+}
+
+function moneyForm(kind, id) {
+  if (!canRecord()) return go('home');
+  if (!S.index) return view(loadingHtml());
+  const r = indexRows().find(x => x.id === id);
+  if (!r) return view(`<p class="pad">${t('memberNotFound')}</p>`);
+  const st = S.settings, dec = st.decimals, bal = (S.money && S.money.b && S.money.b[id]) || {};
+  const pre = kind === 'contribution' ? (r.regular ?? st.contributionAmount) : null;
+  const acct = localStorage.getItem('tb.acct') === 'bank' ? 'bank' : 'cash';
+  view(`<section class="card"><h1>${t('title_' + kind)}</h1>
+    <p class="lead">${esc(r.name)} <span class="muted">${F.memberNo(id)}</span></p>
+    <p class="muted">${t('savingsBalance')}: ${F.money(bal.s || 0)}</p><div id="errs"></div>
+    ${kind === 'contribution' && st.shareCapital ? field(t('putInto'), seg('cat', [['savings', t('catSavings')], ['shares', t('catShares')]], 'savings')) : ''}
+    ${kind === 'payment' ? field(t('paymentType'), `<select id="e-cat">${PAY_CATS.map(c => opt(c, t('cat_' + c), '')).join('')}</select>`) : ''}
+    ${field(t('amountIn', { cur: esc(st.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${pre ? F.toInput(pre, dec) : ''}">`)}
+    ${field(kind === 'withdrawal' ? t('paidFrom') : t('paidInto'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], acct))}
+    <div id="bankref"${acct === 'bank' ? '' : ' hidden'}>${field(t('bankRef'), `<input id="e-ref" maxlength="60" autocomplete="off">`)}</div>
+    ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
+    ${field(kind === 'withdrawal' ? t('reason') : t('noteOptional'), `<input id="e-note" maxlength="120">`)}
+    ${kind === 'withdrawal' ? `<p class="muted">${t('needsApprovalNote')}</p>` : ''}
+    <div class="btnrow"><button class="btn primary big" id="save">${t('save')}</button><a class="btn" href="#/savings">${t('cancel')}</a></div></section>`);
+  $$('input[name="acct"]').forEach(x => { x.onchange = () => { $('#bankref').hidden = segVal('acct') !== 'bank'; }; });
+  $('#save').onclick = () => saveEntry(kind, r);
+}
+
+function saveEntry(kind, r) {
+  const st = S.settings, errs = [];
+  const amount = F.parseMoney($('#e-amount').value, st.decimals);
+  if (!(amount > 0)) errs.push(t('errAmountPositive'));
+  const account = segVal('acct');
+  const bankRef = account === 'bank' ? $('#e-ref').value.trim() : '';
+  const date = $('#e-date').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) errs.push(t('errDate'));
+  else if (date > F.today()) errs.push(t('errFutureDate'));
+  const note = $('#e-note').value.trim();
+  if (kind === 'withdrawal' && !note) errs.push(t('errReason'));
+  if (showErrs(errs)) return;
+  const bal = (S.money && S.money.b && S.money.b[r.id]) || {};
+  if (kind === 'withdrawal' && amount > (bal.s || 0) && !confirm(t('warnOverSavings', { bal: F.money(bal.s || 0) }))) return;
+  if (kind === 'contribution' && bal.l === `${date}|${amount}` && !confirm(t('warnDuplicate'))) return;
+  localStorage.setItem('tb.acct', account);
+
+  const category = kind === 'contribution' ? (segVal('cat') || 'savings') : kind === 'payment' ? $('#e-cat').value : 'savings';
+  const e = baseEntry(kind, { category, memberId: r.id, memberName: r.name, amount, account, bankRef, date, note, status: kind === 'withdrawal' ? 'pending' : 'approved' });
+  const b = writeBatch(db);
+  lockCurrency(b);
+  b.set(doc(db, 'entries', e.receiptNo), e);
+  if (e.status === 'approved') applyMoney(b, e, 1);
+  addLog(b, 'entry_' + kind, `${e.receiptNo} ${r.name} ${F.money(amount)}`);
+  commit(b, e.status === 'pending' ? t('sentForApproval') : t('saved'));
+  S.lastReceipt = { ...e, createdAt: null };
+  go('receipt/' + e.receiptNo);
+}
+
+// ---------- receipt ----------
+function receiptText(e) {
+  const st = S.settings, lines = [st.name, t('receipt') + ': ' + e.receiptNo, t('date') + ': ' + F.fmtYMD(e.date)];
+  if (e.memberName) lines.push(t('memberLine', { name: e.memberName, id: F.memberNo(e.memberId) }));
+  lines.push(typeLabel(e) + ': ' + (signOf(e) < 0 ? '-' : '') + F.money(e.amount) + ' (' + st.currency + ')');
+  if (e.account === 'cash' || e.account === 'bank') lines.push((e.type === 'withdrawal' ? t('paidFrom') : t('paidInto')) + ': ' + t(e.account) + (e.bankRef ? ' (' + t('refShort') + ' ' + e.bankRef + ')' : ''));
+  if (e.reverses) lines.push(t('correctsReceipt', { no: e.reverses }));
+  if (e.note) lines.push(t('noteLabel') + ': ' + e.note);
+  if (e.status !== 'approved') lines.push(t('statusLabel') + ': ' + t('st_' + e.status));
+  if (e.reversedBy) lines.push(t('reversedByLine', { no: e.reversedBy }));
+  lines.push(t('recordedBy') + ': ' + e.createdByName);
+  return lines.join('\n');
+}
+async function shareText(text) {
+  if (navigator.share) {
+    try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  copyText(text);
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta);
+    ta.select(); try { document.execCommand('copy'); } catch (x) { /* ignore */ } ta.remove();
+  }
+  toast(t('copied'));
+}
+async function receiptView(no) {
+  if (!no) return go('savings');
+  view(loadingHtml());
+  let e = null;
+  try { const s = await getDoc(doc(db, 'entries', no)); if (s.exists()) e = s.data({ serverTimestamps: 'estimate' }); } catch (err) { /* offline */ }
+  if (!e && S.lastReceipt && S.lastReceipt.receiptNo === no) e = S.lastReceipt;
+  if (!e) return view(`<p class="pad">${t('receiptNotFound')}</p>`);
+  const own = S.access.memberId && e.memberId === S.access.memberId;
+  if (!canReadAll() && !own) return go('home');
+  let wa = '';
+  if (isStaff() && e.memberId) {
+    try {
+      const c = await getDoc(doc(db, 'memberContacts', e.memberId));
+      const ph = c.exists() ? c.data().phone : '';
+      if (ph) wa = 'https://wa.me/' + ph.replace(/\D/g, '') + '?text=' + encodeURIComponent(receiptText(e));
+    } catch (err) { /* offline */ }
+  }
+  const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && e.type !== 'reversal';
+  view(`<section class="card"><h1>${t('receipt')}</h1><pre class="rtext">${esc(receiptText(e))}</pre>
+    <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button><button class="btn" id="copy">${t('copy')}</button></div>
+    ${wa ? `<a class="btn block" href="${wa}" target="_blank" rel="noopener">${t('whatsappMember')}</a>` : ''}
+    ${canRecord() && e.type === 'contribution' ? `<a class="btn block" href="#/contribution">${t('recordAnother')}</a>` : ''}
+    ${e.reverses ? `<a class="btn block" href="#/receipt/${esc(e.reverses)}">${t('openOriginal')}</a>` : ''}
+    ${e.reversedBy ? `<a class="btn block" href="#/receipt/${esc(e.reversedBy)}">${t('openCorrection')}</a>` : ''}
+    ${canReverse ? `<div id="revbox"><button class="btn block" id="rev">${t('reverseEntry')}</button></div>` : ''}</section>`);
+  const text = receiptText(e);
+  $('#share').onclick = () => shareText(text);
+  $('#copy').onclick = () => copyText(text);
+  if (canReverse) $('#rev').onclick = () => {
+    $('#revbox').innerHTML = `<div class="warn">${t('reverseExplain')}</div>
+      ${field(t('reverseReason'), `<input id="rv-reason" maxlength="120">`)}
+      <button class="btn primary block" id="rvgo">${t('reverseConfirm')}</button>`;
+    $('#rvgo').onclick = () => {
+      const reason = $('#rv-reason').value.trim();
+      if (!reason) return toast(t('errReason'));
+      const r = baseEntry('reversal', { category: e.category, origType: e.type, memberId: e.memberId, memberName: e.memberName, amount: e.amount,
+        account: e.account, date: F.today(), note: reason, status: 'pending', reverses: e.receiptNo });
+      const b = writeBatch(db);
+      b.set(doc(db, 'entries', r.receiptNo), r);
+      addLog(b, 'entry_reversal', `${r.receiptNo} → ${e.receiptNo} ${F.money(e.amount)}`);
+      commit(b, t('sentForApproval'));
+      S.lastReceipt = { ...r, createdAt: null };
+      go('receipt/' + r.receiptNo);
+    };
+  };
+}
+
+// ---------- approvals (Chairman or Admin) ----------
+async function approvals() {
+  if (!canReadAll()) return go('home');
+  view(loadingHtml());
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))); }
+  catch (e) { return view(errBox(e)); }
+  const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date));
+  if (!rows.length) return view(`<h1>${t('pendingList')}</h1><p class="muted">${t('nothingPending')}</p>`);
+  view(`<h1>${t('pendingList')}</h1><ul class="list">${rows.map((e, i) => `<li class="item">
+    <div class="row-between"><strong>${esc(typeLabel(e))}</strong><b class="amt ${signOf(e) < 0 ? 'out' : ''}">${F.money(e.amount)}</b></div>
+    <div>${e.memberName ? esc(e.memberName) + ' · ' : ''}${F.fmtYMD(e.date)}</div>
+    <small class="muted">${esc(e.receiptNo)}${e.reverses ? ' · ' + t('correctsReceipt', { no: esc(e.reverses) }) : ''} · ${t('recordedBy')}: ${esc(e.createdByName)}</small>
+    ${e.note ? `<div class="muted">${esc(e.note)}</div>` : ''}
+    ${!isApprover() ? '' : e.createdBy === S.email ? `<p class="muted">${t('cannotApproveOwn')}</p>`
+      : `<div class="btnrow"><button class="btn primary" data-ok="${i}">${t('approve')}</button><button class="btn" data-no="${i}">${t('reject')}</button></div>`}
+    </li>`).join('')}</ul>`);
+  $$('[data-ok]').forEach(b => { b.onclick = () => decide(rows[+b.dataset.ok], true, b); });
+  $$('[data-no]').forEach(b => { b.onclick = () => decide(rows[+b.dataset.no], false, b); });
+}
+async function decide(e, approve, btn) {
+  if (!approve && !confirm(t('confirmReject'))) return;
+  const b = writeBatch(db);
+  b.update(doc(db, 'entries', e.receiptNo), { status: approve ? 'approved' : 'rejected', approvedBy: S.email, approvedAt: serverTimestamp() });
+  if (approve) {
+    if (e.type === 'reversal') {
+      let o = null;
+      try { const os = await getDoc(doc(db, 'entries', e.reverses)); if (os.exists()) o = os.data(); } catch (x) { /* offline */ }
+      if (!o) return toast(t('errNotOnPhone'));
+      if (o.reversedBy) return toast(t('alreadyReversed'));
+      applyMoney(b, o, -1, e.receiptNo);
+      b.update(doc(db, 'entries', e.reverses), { reversedBy: e.receiptNo });
+    } else applyMoney(b, e, 1);
+  }
+  addLog(b, approve ? 'approved' : 'rejected', `${e.receiptNo} ${typeLabel(e)} ${F.money(e.amount)}`);
+  commit(b, approve ? t('approvedMsg') : t('rejectedMsg'));
+  btn.closest('li').remove();
+}
+
+// ---------- owing list ----------
+function owingRows() {
+  const st = S.settings, today = F.today(), ds = st.duesStart || duesStartDefault(st);
+  return indexRows().filter(r => r.status === 'active').map(r => {
+    const start = r.joinDate && r.joinDate > ds ? r.joinDate : ds;
+    const n = F.periodsDue(start, today, st.frequency, st.dueDay);
+    const amt = r.regular ?? st.contributionAmount;
+    const paid = (S.money && S.money.b && S.money.b[r.id] && S.money.b[r.id].c) || 0;
+    return { ...r, n, owe: n * amt - paid };
+  }).filter(x => x.owe > 0).sort((a, b) => b.owe - a.owe);
+}
+function owing() {
+  if (!canReadAll()) return go('home');
+  const rows = owingRows(), total = rows.reduce((a, r) => a + r.owe, 0);
+  view(`<h1>${t('owingList')}</h1><p class="muted">${t('owingExplain', { date: F.fmtYMD(S.settings.duesStart || duesStartDefault(S.settings)) })}</p>
+    ${rows.length ? `<p><strong>${t('owingSummary', { n: rows.length, amount: F.money(total) })}</strong></p>
+    <ul class="list">${rows.map(r => `<li class="item row-between"><div><a class="plain" href="#/member/${r.id}"><strong>${esc(r.name)}</strong></a><br>
+      <small class="muted">${F.memberNo(r.id)} · ${t('periodsDue', { n: r.n })}</small></div>
+      <div class="right"><b class="amt out">${F.money(r.owe)}</b>${canRecord() ? `<br><a class="btn small" href="#/contribution/${r.id}">${t('record')}</a>` : ''}</div></li>`).join('')}</ul>`
+    : `<p class="ok">${t('nobodyOwes')}</p>`}`);
+}
+
+// ---------- passbook ----------
+async function loadPassbook(id) {
+  const el = $('#passbook'); if (!el) return;
+  let s;
+  try { s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', id), limit(500))); }
+  catch (e) { el.innerHTML = errBox(e); return; }
+  const ms = x => (x && x.toMillis ? x.toMillis() : 0);
+  const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' }))
+    .sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt));
+  if (!rows.length) { el.innerHTML = `<p class="muted">${t('noEntries')}</p>`; return; }
+  const tot = { s: 0, sh: 0, f: 0 };
+  const html = rows.map(e => {
+    if (e.status === 'approved') {
+      const base = e.type === 'reversal' ? { type: e.origType, category: e.category, amount: e.amount, account: 'none', memberId: id } : { ...e, account: 'none' };
+      const { m } = moneyDelta(base, e.type === 'reversal' ? -1 : 1);
+      tot.s += m.s || 0; tot.sh += m.sh || 0; tot.f += m.f || 0;
+    }
+    return entryRow(e, `<small class="muted">${t('savingsAfter', { amount: F.money(tot.s) })}</small>`, false);
+  }).join('');
+  el.innerHTML = `<div class="pbtot"><div><span>${t('tileSavings')}</span><b>${F.money(tot.s)}</b></div>
+    ${S.settings.shareCapital ? `<div><span>${t('tileShares')}</span><b>${F.money(tot.sh)}</b></div>` : ''}
+    <div><span>${t('feesPaid')}</span><b>${F.money(tot.f)}</b></div></div>
+    <p class="muted small">${t('passbookNote', { cur: esc(S.settings.currency) })}</p><ul class="list">${html}</ul>`;
+}
+
+// ---------- import members and opening balances (Admin) ----------
+let importRows = null;
+function importScreen() {
+  if (!isAdmin()) return go('home');
+  importRows = null;
+  view(`<section class="card"><h1>${t('importTitle')}</h1><p>${t('importIntro')}</p>
+    <button class="btn block" id="tpl">${t('downloadTemplate')}</button>
+    ${field(t('chooseCsv'), `<input type="file" id="csv" accept=".csv,text/csv,text/plain">`)}
+    <div id="preview"></div></section>
+    <section class="card"><h2>${t('openingCashTitle')}</h2><p class="muted">${t('openingCashIntro')}</p><div id="errs"></div>
+    ${field(t('openingCash'), `<input id="oc-cash" inputmode="decimal" placeholder="0.00">`)}
+    ${field(t('openingBank'), `<input id="oc-bank" inputmode="decimal" placeholder="0.00">`)}
+    <button class="btn primary block" id="ocsave">${t('saveOpeningCash')}</button></section>`);
+  $('#tpl').onclick = downloadTemplate;
+  $('#csv').onchange = ev => { const f = ev.target.files[0]; if (f) f.text().then(previewImport); };
+  $('#ocsave').onclick = saveOpeningCash;
+}
+function templateHeader() {
+  return ['member_id', 'name', 'google_email', 'phone', 'next_of_kin', 'next_of_kin_phone', 'date_joined', 'opening_savings', ...(S.settings.shareCapital ? ['opening_shares'] : [])];
+}
+function downloadTemplate() {
+  const h = templateHeader(), rows = [h];
+  const existing = indexRows();
+  if (existing.length) existing.forEach(r => rows.push([F.memberNo(r.id), r.name, '', '', '', '', r.joinDate, '', ...(S.settings.shareCapital ? [''] : [])]));
+  else rows.push(['', 'Example Name (delete this row)', 'name@gmail.com', '08031234567', 'Next Of Kin', '08030000000', F.today(), '25000.00', ...(S.settings.shareCapital ? ['0'] : [])]);
+  const blob = new Blob(['\uFEFF' + F.toCSV(rows)], { type: 'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'thriftbox-members-template.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function previewImport(text) {
+  const st = S.settings, rows = F.parseCSV(text), el = $('#preview');
+  if (rows.length < 2) { el.innerHTML = `<p class="warn">${t('csvEmpty')}</p>`; return; }
+  const head = rows[0].map(h => h.trim().toLowerCase());
+  const col = n => head.indexOf(n);
+  if (col('name') < 0 && col('member_id') < 0) { el.innerHTML = `<p class="warn">${t('csvBadHeader')}</p>`; return; }
+  const get = (r, n) => (col(n) >= 0 ? (r[col(n)] || '').trim() : '');
+  const known = new Map(indexRows().map(r => [r.id, r]));
+  const names = new Set(indexRows().map(r => r.name.toLowerCase()));
+  const errs = [], warns = [], out = [];
+  rows.slice(1).forEach((r, i) => {
+    const line = i + 2, idRaw = get(r, 'member_id').toUpperCase();
+    const sav = F.parseMoney(get(r, 'opening_savings') || '0', st.decimals);
+    const shr = F.parseMoney(get(r, 'opening_shares') || '0', st.decimals);
+    if (Number.isNaN(sav) || Number.isNaN(shr)) { errs.push(t('csvRowAmount', { line })); return; }
+    if (idRaw) {
+      const id = 'M' + parseInt(idRaw.replace(/\D/g, ''), 10);
+      const k = known.get(id);
+      if (!k) { errs.push(t('csvRowNoMember', { line, id: idRaw })); return; }
+      const bal = S.money && S.money.b && S.money.b[id];
+      if ((sav || shr) && bal && (bal.s || bal.sh)) warns.push(t('csvRowHasBalance', { line, name: k.name }));
+      if (sav || shr) out.push({ memberId: id, name: k.name, sav, shr });
+      return;
+    }
+    const name = get(r, 'name').replace(/\|/g, ' ').replace(/\s+/g, ' ');
+    if (!name) { errs.push(t('csvRowNoName', { line })); return; }
+    const email = get(r, 'google_email').toLowerCase();
+    if (email && !EMAIL_RE.test(email)) { errs.push(t('csvRowEmail', { line })); return; }
+    const phone = F.phone(get(r, 'phone'), st.phoneCode), nokPhone = F.phone(get(r, 'next_of_kin_phone'), st.phoneCode);
+    if (phone === null || nokPhone === null) { errs.push(t('csvRowPhone', { line })); return; }
+    let joinDate = get(r, 'date_joined');
+    if (joinDate && !/^\d{4}-\d{2}-\d{2}$/.test(joinDate)) { errs.push(t('csvRowDate', { line })); return; }
+    if (!joinDate) joinDate = F.today();
+    if (names.has(name.toLowerCase())) warns.push(t('csvRowSameName', { line, name }));
+    out.push({ memberId: null, name, email, phone, nokName: get(r, 'next_of_kin'), nokPhone, joinDate, sav, shr });
+  });
+  if (errs.length) { el.innerHTML = `<div class="warn">${errs.slice(0, 15).map(esc).join('<br>')}${errs.length > 15 ? '<br>…' : ''}</div><p>${t('csvFixAndRetry')}</p>`; return; }
+  importRows = out;
+  const newCount = out.filter(x => !x.memberId).length;
+  const totSav = out.reduce((a, x) => a + x.sav, 0), totShr = out.reduce((a, x) => a + x.shr, 0);
+  el.innerHTML = `<div class="ok">${t('csvSummary', { n: newCount, b: out.filter(x => x.sav || x.shr).length, amount: F.money(totSav) })}
+    ${totShr ? '<br>' + t('csvShares', { amount: F.money(totShr) }) : ''}</div>
+    ${warns.length ? `<div class="warn">${warns.slice(0, 10).map(esc).join('<br>')}</div>` : ''}
+    <label class="chk"><input type="checkbox" id="imp-consent"> ${t('importConsent')}</label>
+    <button class="btn primary big block" id="impgo">${t('importNow')}</button>`;
+  $('#impgo').onclick = runImport;
+}
+async function runImport() {
+  if (!importRows || !importRows.length) return;
+  if (!$('#imp-consent').checked) return toast(t('errConsent'));
+  if (!navigator.onLine) return toast(t('needsNet'));
+  const btn = $('#impgo'); btn.disabled = true;
+  const today = F.today(), CHUNK = 40;
+  let done = 0;
+  try {
+    markSyncing();
+    for (let i = 0; i < importRows.length; i += CHUNK) {
+      const chunk = importRows.slice(i, i + CHUNK);
+      await runTransaction(db, async tx => {
+        const cref = doc(db, 'summary', 'counters');
+        const cs = await tx.get(cref);
+        const startSeq = (cs.data() && cs.data().memberSeq) || 0;
+        let seq = startSeq, lastEntry = null;
+        const acc = { t: {}, b: {} }, idx = {};
+        const logId = addLog(tx, 'import', t('importLog', { n: chunk.length }));
+        for (const row of chunk) {
+          let mid = row.memberId;
+          if (!mid) {
+            seq++; mid = 'M' + seq;
+            tx.set(doc(db, 'members', mid), { no: seq, name: row.name, status: 'active', joinDate: row.joinDate, regularAmount: null, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
+            tx.set(doc(db, 'memberContacts', mid), { email: row.email, phone: row.phone, nokName: row.nokName, nokPhone: row.nokPhone, consent: true, updatedAt: serverTimestamp() });
+            idx['m.' + mid] = idxValue(row.name, 'active', null, row.joinDate);
+          }
+          for (const [cat, amt] of [['savings', row.sav], ['shares', row.shr]]) {
+            if (!(amt > 0)) continue;
+            const e = baseEntry('opening', { category: cat, memberId: mid, memberName: row.name, amount: amt, account: 'none', date: today, note: t('importNote'), status: 'approved' });
+            tx.set(doc(db, 'entries', e.receiptNo), e);
+            addMoney(acc, e, 1);
+            lastEntry = e.receiptNo;
+          }
+        }
+        if (seq !== startSeq) tx.update(cref, { memberSeq: seq });
+        if (Object.keys(idx).length) tx.update(doc(db, 'summary', 'memberIndex'), idx);
+        if (lastEntry) {
+          if (!S.settings.currencyLocked) tx.update(doc(db, 'society', 'settings'), { currencyLocked: true });
+          writeMoney(tx, acc, lastEntry, null);
+        }
+      });
+      done += chunk.length;
+      btn.textContent = t('importProgress', { done, total: importRows.length });
+    }
+    toast(t('importDone', { n: done }));
+    importRows = null;
+    go('members');
+  } catch (e) {
+    btn.disabled = false;
+    toast(t('importStopped', { done, reason: friendlyError(e) }));
+  }
+}
+function saveOpeningCash() {
+  const st = S.settings, errs = [];
+  const cash = F.parseMoney($('#oc-cash').value || '0', st.decimals), bank = F.parseMoney($('#oc-bank').value || '0', st.decimals);
+  if (Number.isNaN(cash) || Number.isNaN(bank)) errs.push(t('errAmount', { field: t('openingCashTitle') }));
+  if (!errs.length && !cash && !bank) errs.push(t('errAmountPositive'));
+  if (showErrs(errs)) return;
+  if (!confirm(t('confirmOpeningCash', { cash: F.money(cash), bank: F.money(bank) }))) return;
+  const b = writeBatch(db), acc = { t: {}, b: {} };
+  lockCurrency(b);
+  let last = null;
+  for (const [account, amt] of [['cash', cash], ['bank', bank]]) {
+    if (!amt) continue;
+    const e = baseEntry('openingCash', { amount: amt, account, date: F.today(), note: t('openingCashTitle'), status: 'approved' });
+    b.set(doc(db, 'entries', e.receiptNo), e);
+    addMoney(acc, e, 1);
+    last = e.receiptNo;
+  }
+  writeMoney(b, acc, last, null);
+  addLog(b, 'openingCash', `${t('cash')} ${F.money(cash)}, ${t('bank')} ${F.money(bank)}`);
+  commit(b, t('saved'));
+  go('savings');
 }
