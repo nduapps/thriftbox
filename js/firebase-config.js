@@ -4,10 +4,10 @@
 // rules are what protect your data.
 
 export const firebaseConfig = {
-  apiKey: "AIzaSyBeteqyP7dZq54uzf5Pq_FV7_bkP1Oiq3Y",
-  authDomain: "thriftbox-nzuko.firebaseapp.com",
-  projectId: "thriftbox-nzuko",
-  storageBucket: "thriftbox-nzuko.firebasestorage.app",
-  messagingSenderId: "1098091692898",
-  appId: "1:1098091692898:web:a13287f334f6b11e6d223b"
+  apiKey: "AIzaSyAzUgpaT9WWMEdyber-3IvtpCv7Ow03yNE",
+  authDomain: "thriftbox-app.firebaseapp.com",
+  projectId: "thriftbox-app",
+  storageBucket: "thriftbox-app.firebasestorage.app",
+  messagingSenderId: "451313151968",
+  appId: "1:451313151968:web:c004552dfaf91d38178585"
 };
