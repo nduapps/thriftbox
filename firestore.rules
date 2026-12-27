@@ -1,23 +1,105 @@
 rules_version = '2';
 
-// ThriftBox security rules, version 5.1 (settings hidden from people without access).
-// Phase 5 added year-end, closed years, dividends, notes, conflicts and restore.
+// ThriftBox security rules, version 6.0 (many societies, each locked away from the others).
 // These rules are what really protect the data: the app screens only hide buttons.
+//
+//   config/app                 switches set by Ndu Apps in the Firebase console
+//   people/{email}             how many societies this person has started
+//   people/{email}/in/{sid}    the list of societies a person is in
+//   societies/{sid}            name and plan; everything else of a society is inside it
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ---------- who is asking ----------
     function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
     function myEmail() { return request.auth.token.email.lower(); }
-    function logPath(id) { return /databases/$(database)/documents/log/$(id); }
-    function memberPath(id) { return /databases/$(database)/documents/members/$(id); }
-    function accessPath(e) { return /databases/$(database)/documents/access/$(e); }
-    function settingsPath() { return /databases/$(database)/documents/society/settings; }
-    function countersPath() { return /databases/$(database)/documents/summary/counters; }
-    function moneyPath() { return /databases/$(database)/documents/summary/money; }
-    function entryPath(no) { return /databases/$(database)/documents/entries/$(no); }
-    function loanPath(id) { return /databases/$(database)/documents/loans/$(id); }
-    function lockPath(mid) { return /databases/$(database)/documents/loanLocks/$(mid); }
+    function configPath() { return /databases/$(database)/documents/config/app; }
+    function appConfig() { return get(configPath()).data; }
+    function mePath() { return /databases/$(database)/documents/people/$(myEmail()); }
+    function accessIn(s, e) { return /databases/$(database)/documents/societies/$(s)/access/$(e); }
+    function isAdminOf(s) {
+      return signedIn() && exists(accessIn(s, myEmail()))
+        && get(accessIn(s, myEmail())).data.active == true && get(accessIn(s, myEmail())).data.role == 'admin';
+    }
+
+    // Switches: anyone signed in may read them, nobody can change them from the app.
+    match /config/app {
+      allow get: if signedIn();
+    }
+
+    // ---------- a person's own entry ----------
+    match /people/{email} {
+      allow get, delete: if signedIn() && email == myEmail();
+      // Up to 5 societies can be started by one person.
+      allow create: if signedIn() && email == myEmail()
+        && request.resource.data.keys().hasOnly(['created'])
+        && request.resource.data.created is list && request.resource.data.created.size() == 1;
+      allow update: if signedIn() && email == myEmail()
+        && request.resource.data.keys().hasOnly(['created'])
+        && request.resource.data.created.size() == resource.data.created.size() + 1
+        && request.resource.data.created.size() <= 5
+        && request.resource.data.created.hasAll(resource.data.created);
+
+      // The list must always say the same as the society's own access list.
+      match /in/{sid} {
+        allow read: if signedIn() && email == myEmail();
+        allow create, update: if signedIn() && (email == myEmail() || isAdminOf(sid))
+          && request.resource.data.keys().hasOnly(['name', 'active'])
+          && request.resource.data.name is string && request.resource.data.name.size() <= 100
+          && request.resource.data.active is bool
+          && getAfter(accessIn(sid, email)).data.active == request.resource.data.active;
+        allow delete: if signedIn() && (isAdminOf(sid)
+          || (email == myEmail() && (!existsAfter(accessIn(sid, email)) || getAfter(accessIn(sid, email)).data.active == false)));
+      }
+    }
+
+    // =====================================================================
+    // One society. Nothing in here can be reached from another society.
+    // =====================================================================
+    match /societies/{sid} {
+
+    function rootPath() { return /databases/$(database)/documents/societies/$(sid); }
+
+    // The name can be read by a signed-in person who has the society's code (from an invitation).
+    // Societies can never be listed.
+    allow get: if signedIn();
+    allow create: if signedIn() && sid.matches('^[A-HJ-NP-Z2-9]{10}$')
+      && request.resource.data.keys().hasOnly(['name', 'plan', 'createdAt'])
+      && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100
+      && request.resource.data.plan == 'free' && request.resource.data.createdAt == request.time
+      && (!exists(configPath()) || appConfig().get('newSocieties', true) == true)
+      && getAfter(settingsPath()).data.get('restoreBy', getAfter(settingsPath()).data.firstAdminEmail) == myEmail()
+      && !exists(settingsPath())
+      && sid in getAfter(mePath()).data.created
+      && (!exists(mePath()) || !(sid in get(mePath()).data.created));
+    // The Admin can change the name. The plan is changed only by Ndu Apps in the Firebase console.
+    allow update: if isAdmin()
+      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+      && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100;
+    allow delete: if isDeleter();
+
+    // Deleting a whole society: only its Admin, only after marking it for deletion.
+    function isDeleter() { return isAdmin() && get(settingsPath()).data.get('deleting', false) == true; }
+    match /{rest=**} {
+      allow read, delete: if isDeleter();
+    }
+
+    // Free limit on active members. It works only after Ndu Apps switches premium on.
+    function canGrow() {
+      return !exists(configPath()) || appConfig().get('premiumOn', false) != true
+        || get(rootPath()).data.get('plan', 'free') == 'premium'
+        || getAfter(countersPath()).data.active <= appConfig().get('freeLimit', 20);
+    }
+
+    // ---------- who is asking ----------
+    function logPath(id) { return /databases/$(database)/documents/societies/$(sid)/log/$(id); }
+    function memberPath(id) { return /databases/$(database)/documents/societies/$(sid)/members/$(id); }
+    function accessPath(e) { return /databases/$(database)/documents/societies/$(sid)/access/$(e); }
+    function settingsPath() { return /databases/$(database)/documents/societies/$(sid)/society/settings; }
+    function countersPath() { return /databases/$(database)/documents/societies/$(sid)/summary/counters; }
+    function moneyPath() { return /databases/$(database)/documents/societies/$(sid)/summary/money; }
+    function entryPath(no) { return /databases/$(database)/documents/societies/$(sid)/entries/$(no); }
+    function loanPath(id) { return /databases/$(database)/documents/societies/$(sid)/loans/$(id); }
+    function lockPath(mid) { return /databases/$(database)/documents/societies/$(sid)/loanLocks/$(mid); }
 
     function myAccess() { return get(accessPath(myEmail())).data; }
     function hasAccess() { return signedIn() && exists(accessPath(myEmail())) && myAccess().active == true; }
@@ -31,7 +113,7 @@ service cloud.firestore {
 
     // The very first sign-in: settings do not exist yet and this person is claiming Admin.
     function isFirstSetup() {
-      return signedIn() && !exists(settingsPath())
+      return signedIn() && !exists(settingsPath()) && !exists(rootPath()) && existsAfter(rootPath())
         && getAfter(settingsPath()).data.firstAdminEmail == myEmail();
     }
 
@@ -48,14 +130,15 @@ service cloud.firestore {
     function curYear() { return get(settingsPath()).data.currentYear; }
     function closingYear() { return getAfter(settingsPath()).data.currentYear == curYear() + 1; }
 
-    // Restore: only into an empty project, only by an Admin named in the backup, and only
+    // Restore: only into a newly started society, only by an Admin named in the backup, and only
     // until the restore finishes (the last step writes the settings back without the flag).
     function restoreMode() {
       return signedIn() && exists(settingsPath())
         && get(settingsPath()).data.get('restoring', false) == true
         && get(settingsPath()).data.get('restoreBy', '') == myEmail();
     }
-    match /{document=**} {
+    // At least one level down, so the society's own plan can never be changed this way.
+    match /{part}/{document=**} {
       allow write: if restoreMode();
     }
 
@@ -70,18 +153,16 @@ service cloud.firestore {
     }
 
     match /society/settings {
-      // Anyone signed in may find out that nothing is set up yet (resource is null).
-      // Once a society exists, only people with access can read its settings.
-      allow get: if signedIn() && (resource == null || hasAccess());
-      allow create: if signedIn()
+      allow get: if hasAccess();
+      allow create: if isFirstSetup()
         && request.resource.data.firstAdminEmail == myEmail()
         && request.resource.data.adminEmails == [myEmail()]
         && request.resource.data.currencyLocked == false
         && request.resource.data.version == 1
         && getAfter(accessPath(myEmail())).data.role == 'admin'
         && logged();
-      // start of a restore into an empty project
-      allow create: if signedIn()
+      // start of a restore into a new society
+      allow create: if signedIn() && !exists(rootPath()) && existsAfter(rootPath())
         && request.resource.data.get('restoring', false) == true
         && request.resource.data.restoreBy == myEmail()
         && myEmail() in request.resource.data.adminEmails;
@@ -97,7 +178,7 @@ service cloud.firestore {
         // a new year is opened only together with saving the closed year
         && (unchanged(['currentYear'])
             || (request.resource.data.currentYear == resource.data.currentYear + 1
-                && existsAfter(/databases/$(database)/documents/years/$(string(resource.data.currentYear)))))
+                && existsAfter(/databases/$(database)/documents/societies/$(sid)/years/$(string(resource.data.currentYear)))))
         && adminsOk()
         && logged();
       // The first money entry locks the currency for the year.
@@ -132,6 +213,10 @@ service cloud.firestore {
         && getAfter(settingsPath()).data.restoreBy == myEmail()
         && request.resource.data.role == 'admin';
       allow create, update: if isAdmin() && validAccess(email) && adminListMatches(email) && logged();
+      // Anyone except an Admin can leave by themselves.
+      allow update: if hasAccess() && email == myEmail() && role() != 'admin'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'updatedAt', 'logId'])
+        && request.resource.data.active == false && logged();
       allow delete: if false;
     }
 
@@ -166,7 +251,7 @@ service cloud.firestore {
         && id == 'M' + string(request.resource.data.no)
         && request.resource.data.no > get(countersPath()).data.memberSeq
         && request.resource.data.no <= getAfter(countersPath()).data.memberSeq
-        && request.resource.data.version == 1
+        && request.resource.data.version == 1 && request.resource.data.status == 'active'
         && request.resource.data.createdBy == myEmail()
         && logged();
       // Every edit must raise the version by one, so stale offline edits are refused.
@@ -174,6 +259,11 @@ service cloud.firestore {
         && request.resource.data.no == resource.data.no
         && request.resource.data.version == resource.data.version + 1
         && unchanged(['createdAt', 'createdBy'])
+        // a change of status must be counted in the same step
+        && (request.resource.data.status == resource.data.status
+            || (getAfter(countersPath()).data.get('last', '') == id
+                && getAfter(countersPath()).data.active == get(countersPath()).data.active
+                   + (request.resource.data.status == 'active' ? 1 : -1)))
         && logged();
       allow delete: if false;
     }
@@ -192,11 +282,21 @@ service cloud.firestore {
     // ---------- summary documents ----------
     match /summary/counters {
       allow read: if canReadAll();
-      allow create: if isFirstSetup() && request.resource.data.memberSeq == 0;
+      allow create: if isFirstSetup() && request.resource.data == {'memberSeq': 0, 'active': 0};
       allow update: if canRecord()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberSeq'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberSeq', 'active'])
         && request.resource.data.memberSeq > resource.data.memberSeq
-        && existsAfter(memberPath('M' + string(request.resource.data.memberSeq)));
+        && request.resource.data.active == resource.data.active + request.resource.data.memberSeq - resource.data.memberSeq
+        && existsAfter(memberPath('M' + string(request.resource.data.memberSeq)))
+        && canGrow();
+      // one member became active or inactive
+      allow update: if canRecord()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'last'])
+        && request.resource.data.last is string
+        && get(memberPath(request.resource.data.last)).data.status != getAfter(memberPath(request.resource.data.last)).data.status
+        && request.resource.data.active == resource.data.active
+           + (getAfter(memberPath(request.resource.data.last)).data.status == 'active' ? 1 : -1)
+        && (request.resource.data.active < resource.data.active || canGrow());
       allow delete: if false;
     }
     match /summary/memberIndex {
@@ -475,6 +575,8 @@ service cloud.firestore {
         && request.resource.data.at == request.time
         && request.resource.data.action is string;
       allow update, delete: if false;
+    }
+
     }
 
     // Anything not listed above is refused.

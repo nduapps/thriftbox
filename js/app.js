@@ -1,9 +1,9 @@
-// ThriftBox — Phase 1: setup, sign-in, roles and members.
+// ThriftBox: one app for many societies. Every record of a society sits under societies/<code>.
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged, deleteUser, reauthenticateWithPopup } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, onSnapshot, getDoc, getDocs,
-  query, where, orderBy, limit, startAfter, runTransaction, writeBatch, serverTimestamp, waitForPendingWrites, increment,
+  query, where, orderBy, limit, startAfter, runTransaction, writeBatch, setDoc, deleteDoc, serverTimestamp, waitForPendingWrites, increment, arrayUnion,
   terminate, clearIndexedDbPersistence, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
@@ -11,7 +11,7 @@ import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '5.1.0';
+const APP_VERSION = '6.0.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -40,6 +40,7 @@ function friendlyError(e) {
   const c = e && e.code || '';
   if (c.includes('permission-denied')) return t('errPermission');
   if (c.includes('unavailable')) return t('errOffline');
+  if (c.includes('resource-exhausted')) return t('errBusy');
   if (c.includes('failed-precondition')) return t('errNotOnPhone');
   return (e && e.message) || String(e);
 }
@@ -52,7 +53,7 @@ document.title = t('appName');
 $('#title').textContent = t('appName');
 
 // ---------- state ----------
-const S = { user: null, email: '', settings: null, access: null, index: null, money: null, loanIndex: null, settingsSub: null, accessSub: null, gate: null, indexSub: null, moneySub: null, loanSub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home', nav: 0 };
+const S = { user: null, email: '', sid: null, mine: null, mineSub: null, config: {}, settings: null, access: null, index: null, money: null, loanIndex: null, settingsSub: null, accessSub: null, gate: null, indexSub: null, moneySub: null, loanSub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home', nav: 0 };
 const role = () => S.access?.role;
 const isAdmin = () => role() === 'admin';
 const isStaff = () => ['admin', 'chairman', 'treasurer'].includes(role());
@@ -79,20 +80,26 @@ addEventListener('offline', badge);
 // and, for member details, settings and notes, kept as a conflict for the Admin to settle.
 function commit(batch, okMsg, j) {
   markSyncing();
-  const id = j ? journalAdd(j) : null;
+  const id = j ? journalAdd(j) : null, sid = S.sid;
   batch.commit().then(() => { if (id) journalRemove(id); }).catch(e => {
     toast(t('notSaved', { reason: friendlyError(e) }));
     if (id) journalRemove(id);
-    writeFailed(j || { label: okMsg || t('aChange') }, e);
+    if (sid) writeFailed(j || { label: okMsg || t('aChange') }, e, sid);
   });
   if (okMsg) toast(okMsg);
 }
 // Adds an activity-log entry to a batch or transaction; returns its id.
 function addLog(w, action, detail = '') {
-  const ref = doc(collection(db, 'log'));
+  const ref = doc(C('log'));
   w.set(ref, { action, detail: String(detail).slice(0, 200), by: S.email, at: serverTimestamp() });
   return ref.id;
 }
+
+// ---------- where a society's records live ----------
+const D = (...path) => doc(db, 'societies', S.sid, ...path);
+const C = name => collection(db, 'societies', S.sid, name);
+const CODE_RE = /^[A-HJ-NP-Z2-9]{10}$/;
+const placeOf = (email, sid) => doc(db, 'people', email, 'in', sid);
 
 // ---------- start-up ----------
 let auth = null, db = null;
@@ -106,6 +113,10 @@ if (!configured) {
   onAuthStateChanged(auth, onUser);
 }
 badge();
+{
+  const j = readCode(location.search);
+  if (j) { sessionStorage.setItem('tb.join', j); history.replaceState(null, '', location.pathname); }
+}
 
 if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
@@ -113,31 +124,98 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) toast(t('updateReady')); });
 }
 
-function stopAll() {
+function closeSociety() {
   if (S.accessSub) S.accessSub(); S.accessSub = null;
   stopIndex(); stopSettings();
-  S.access = null;
+  S.access = null; S.sid = null; S.plan = null; S.gate = null; S.pendingReq = null; S.lastReceipt = null; S.route = 'home'; S.nav++;
+  $('#nav').hidden = true;
+}
+function stopAll() {
+  closeSociety();
+  if (S.mineSub) S.mineSub(); S.mineSub = null; S.mine = null;
 }
 function onUser(user) {
   stopAll();
-  S.user = user; $('#nav').hidden = true;
+  S.user = user;
   if (!user) return showSignIn();
   S.email = (user.email || '').toLowerCase();
   markSyncing();
-  watchAccess();
+  view(loadingHtml());
+  getDoc(doc(db, 'config', 'app')).then(d => { S.config = d.exists() ? d.data() : {}; if (S.route === 'pick') pickSociety(); }).catch(() => {});
+  watchMine();
 }
 
-// The access entry is read first. The settings are opened only for people the Admin has let in,
-// so a stranger who signs in learns nothing about the society.
+// ---------- the societies this person is in ----------
+const showCode = c => `${c.slice(0, 5)}-${c.slice(5)}`;
+// Accepts a code typed by hand or a whole invitation link.
+function readCode(text) {
+  const m = String(text || '').match(/[?&]join=([^&#\s]+)/);
+  const c = (m ? m[1] : String(text || '')).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return CODE_RE.test(c) ? c : null;
+}
+function newCode() {
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), x => A[x % A.length]).join('');
+}
+const lastKey = () => 'tb.sid.' + S.email;
+function watchMine() {
+  S.mineSub = onSnapshot(collection(db, 'people', S.email, 'in'), { includeMetadataChanges: true }, snap => {
+    const first = S.mine == null;
+    if (first && snap.empty && snap.metadata.fromCache) { if (!navigator.onLine) showNeedNet(); return; }
+    S.mine = snap.docs.map(d => ({ sid: d.id, ...d.data() })).filter(x => x.active).sort((a, b) => a.name.localeCompare(b.name));
+    if (first) startScreen();
+    else if (S.route === 'pick' && !S.sid) pickSociety();
+  }, showError);
+}
+function startScreen() {
+  const invited = readCode(sessionStorage.getItem('tb.join'));
+  if (invited) { sessionStorage.removeItem('tb.join'); return openSociety(invited); }
+  const last = localStorage.getItem(lastKey());
+  if (S.mine.some(x => x.sid === last)) return openSociety(last);
+  if (S.mine.length === 1) return openSociety(S.mine[0].sid);
+  pickSociety();
+}
+function openSociety(sid) {
+  closeSociety();
+  S.sid = sid;
+  if (location.hash && location.hash !== '#/home') history.replaceState(null, '', location.pathname + '#/home');
+  watchAccess();
+}
+// Choose, start or join a society.
+function pickSociety() {
+  closeSociety(); S.route = 'pick';
+  const list = S.mine || [], canStart = S.config.newSocieties !== false;
+  view(`<section class="card"><h1>${list.length ? t('mySocieties') : t('welcomeTitle')}</h1><p>${list.length ? t('pickIntro') : t('welcomeIntro')}</p>
+    ${list.length ? `<ul class="list">${list.map(x => `<li><a href="#" data-open="${esc(x.sid)}"><span>${esc(x.name)}</span></a></li>`).join('')}</ul>` : ''}</section>
+    <section class="card"><h2>${t('joinTitle')}</h2><p class="muted">${t('joinIntro')}</p>
+    ${field(t('joinCode'), '<input id="j-code" autocomplete="off" autocapitalize="characters">')}
+    <button class="btn block" id="j-go">${t('joinGo')}</button></section>
+    <section class="card"><h2>${t('startTitle')}</h2><p class="muted">${canStart ? t('startIntro') : t('startPaused')}</p>
+    ${canStart ? `<button class="btn primary block big" id="st-go">${t('startGo')}</button><p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` : ''}</section>
+    <section class="card"><p class="muted">${t('signedInAs', { email: esc(S.email) })}</p>
+    <p class="muted small">${t('recordsOnly')}</p>${linksHtml()}
+    <button class="btn block" id="delme">${t('deleteMe')}</button>${signOutBtn()}</section>`);
+  wireSignOut();
+  $('#delme').onclick = deleteMe;
+  $$('[data-open]').forEach(a => { a.onclick = ev => { ev.preventDefault(); openSociety(a.dataset.open); }; });
+  $('#j-go').onclick = () => { const c = readCode($('#j-code').value); if (!c) return toast(t('errCode')); openSociety(c); };
+  if (canStart) { $('#st-go').onclick = showSetup; $('#restore-link').onclick = ev => { ev.preventDefault(); restoreScreen(); }; }
+}
+const linksHtml = () => `<p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a> · <a href="terms.html">${t('termsLink')}</a> · <a href="delete-data.html">${t('deleteLink')}</a></p>`;
+
+// The access entry is read first. The settings are opened only for people the Admin has let in.
 function watchAccess() {
   view(loadingHtml());
   S.gate = null;
-  S.accessSub = onSnapshot(doc(db, 'access', S.email), { includeMetadataChanges: true }, snap => {
+  S.accessSub = onSnapshot(D('access', S.email), { includeMetadataChanges: true }, snap => {
     const d = snap.exists() ? snap.data() : null;
+    if (S.restoring) return;
     if (!d || !d.active) {
       if (!d && snap.metadata.fromCache) { if (!navigator.onLine) showNeedNet(); return; }
       S.access = null; stopIndex(); stopSettings();
-      return noAccessYet(d ? 'removed' : 'none');
+      const gate = d ? 'removed' : 'none';
+      if (S.gate !== gate) { S.gate = gate; showWaiting(); }
+      return;
     }
     S.gate = null;
     const roleChanged = S.access && (S.access.role !== d.role || S.access.memberId !== d.memberId);
@@ -149,18 +227,8 @@ function watchAccess() {
   }, showError);
 }
 
-// Signed in, but not on the access list: either nothing is set up yet, or this person must ask.
-async function noAccessYet(gate) {
-  if (S.gate === gate || S.restoring) return;
-  S.gate = gate;
-  let empty = false;
-  try { empty = !(await getDoc(doc(db, 'society', 'settings'))).exists(); } catch (e) { /* refused: the society exists */ }
-  if (S.gate !== gate || S.access || !S.user) return;
-  if (empty && gate === 'none') showSetup(); else showWaiting();
-}
-
 function watchSettings() {
-  S.settingsSub = onSnapshot(doc(db, 'society', 'settings'), { includeMetadataChanges: true }, snap => {
+  S.settingsSub = onSnapshot(D('society', 'settings'), { includeMetadataChanges: true }, snap => {
     if (!snap.exists()) {
       if (snap.metadata.fromCache && !navigator.onLine) showNeedNet();
       return;
@@ -170,7 +238,13 @@ function watchSettings() {
     F.configure(S.settings, L._locale);
     $('#title').textContent = S.settings.name || t('appName');
     if (!S.access) return;
+    if (S.settings.deleting || S.settings.restoring) return unfinished();
+    localStorage.setItem(lastKey(), S.sid);
+    // Keep the name in this person's own list up to date.
+    const mine = (S.mine || []).find(x => x.sid === S.sid);
+    if (first && navigator.onLine && (!mine || mine.name !== S.settings.name)) setDoc(placeOf(S.email, S.sid), { name: S.settings.name, active: true }).catch(() => {});
     if (first) {
+      getDoc(doc(db, 'societies', S.sid)).then(r => { S.plan = r.exists() ? r.data().plan : 'free'; }).catch(() => {});
       if (canReadAll()) { watchIndex(); watchMoney(); watchLoans(); }
       route();
       journalCheck();
@@ -191,7 +265,7 @@ function stopSettings() {
 // It makes the member list and search instant and costs a single read.
 function watchIndex() {
   if (S.indexSub) return;
-  S.indexSub = onSnapshot(doc(db, 'summary', 'memberIndex'), snap => {
+  S.indexSub = onSnapshot(D('summary', 'memberIndex'), snap => {
     const first = S.index == null;
     S.index = snap.exists() ? (snap.data().m || {}) : {};
     if (S.route === 'home' || (first && ['contribution', 'payment', 'withdrawal', 'owing', 'user-edit', 'yearend'].includes(S.route))) route();
@@ -215,7 +289,7 @@ function indexRows() {
 // Running totals: one small document with society totals (t) and each member's balances (b).
 function watchMoney() {
   if (S.moneySub) return;
-  S.moneySub = onSnapshot(doc(db, 'summary', 'money'), snap => {
+  S.moneySub = onSnapshot(D('summary', 'money'), snap => {
     const first = S.money == null;
     S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
     if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook', 'yearend'].includes(S.route))) route();
@@ -233,10 +307,11 @@ const ROUTES = {
   receipt: receiptView, approvals, owing, import: importScreen,
   loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment'),
   cashbook, cashentry: cashEntryForm, monthcheck: monthCheck, reports, reminders,
+  invite: inviteScreen, leave: leaveScreen, deletesociety: deleteSocietyScreen,
   notes: notesScreen, yearend: yearEnd, backup: backupScreen, conflicts, notsaved: notSaved, year: yearView
 };
 function route() {
-  if (!S.access || !S.settings || S.restoring) return;
+  if (!S.access || !S.settings || S.restoring || S.settings.deleting || S.settings.restoring) return;
   const [r, ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   const arg = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
   S.nav++;
@@ -261,7 +336,7 @@ function showNav(r) {
     || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r))
     || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r))
     || (k === 'home' && ['cashbook', 'cashentry', 'monthcheck', 'reports', 'reminders', 'notes'].includes(r))
-    || (k === 'more' && ['yearend', 'backup', 'conflicts', 'notsaved', 'year'].includes(r));
+    || (k === 'more' && ['yearend', 'backup', 'conflicts', 'notsaved', 'year', 'invite', 'leave', 'deletesociety'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -284,7 +359,7 @@ function showSignIn() {
     <button class="btn primary block big" id="go">${t('signInGoogle')}</button>
     ${navigator.onLine ? '' : `<p class="warn">${t('signInNeedsNet')}</p>`}
     <p class="muted small">${t('signInPrivate')}</p>
-    <p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a></p></section>`);
+    ${linksHtml()}</section>`);
   $('#go').onclick = async () => {
     const p = new GoogleAuthProvider();
     p.setCustomParameters({ prompt: 'select_account' });
@@ -306,21 +381,32 @@ function showError(e) {
 }
 async function showWaiting() {
   S.nav++;
+  const n0 = S.nav, sid = S.sid;
   $('#nav').hidden = true;
-  view(`<section class="card"><h1>${t('waitTitle')}</h1><p>${t('waitText', { email: '<strong>' + esc(S.email) + '</strong>' })}</p>
-    <div id="reqbox"></div>${signOutBtn()}</section>`);
+  view(loadingHtml());
+  let name = null, sent = false;
+  try {
+    const root = await getDoc(doc(db, 'societies', sid));
+    if (leftScreen(n0)) return;
+    if (!root.exists()) { toast(t('noSuchSociety')); return pickSociety(); }
+    name = root.data().name;
+  } catch (e) { /* offline */ }
+  try { const r = await getDoc(D('requests', S.email)); sent = r.exists() && !r.data().handled; } catch (e) { /* offline */ }
+  if (leftScreen(n0)) return;
+  view(`<section class="card"><h1>${name ? t('joinNamed', { name: esc(name) }) : t('waitTitle')}</h1>
+    <p>${t('waitText', { email: '<strong>' + esc(S.email) + '</strong>' })}</p>
+    <div id="reqbox"></div><button class="btn block" id="mine">${t('otherSocieties')}</button>${signOutBtn()}</section>`);
   wireSignOut();
-  let sent = false;
-  try { const r = await getDoc(doc(db, 'requests', S.email)); sent = r.exists() && !r.data().handled; } catch (e) { /* offline */ }
-  const box = $('#reqbox'); if (!box) return;
+  $('#mine').onclick = pickSociety;
+  const box = $('#reqbox');
   if (sent) { box.innerHTML = `<p class="ok">${t('requestSent')}</p>`; return; }
   box.innerHTML = `${field(t('yourName'), `<input id="rname" maxlength="80" value="${esc(S.user.displayName || '')}">`)}
     <button class="btn primary block" id="ask">${t('askAccess')}</button>`;
   $('#ask').onclick = () => {
-    const name = $('#rname').value.trim();
-    if (!name) return toast(t('enterName'));
+    const nm = $('#rname').value.trim();
+    if (!nm) return toast(t('enterName'));
     const b = writeBatch(db);
-    b.set(doc(db, 'requests', S.email), { name, email: S.email, at: serverTimestamp(), handled: false });
+    b.set(D('requests', S.email), { name: nm, email: S.email, at: serverTimestamp(), handled: false });
     commit(b);
     box.innerHTML = `<p class="ok">${t('requestSent')}</p>`;
   };
@@ -328,7 +414,10 @@ async function showWaiting() {
 
 // ---------- setup and settings ----------
 function defaultSettings() {
-  const c = COUNTRIES[0];
+  // Start from the country this phone's clock is set to, when it is on the list.
+  let zone = '';
+  try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { /* old phone */ }
+  const c = COUNTRIES.find(x => x[2] === zone) || COUNTRIES[0];
   return {
     name: '', country: c[0], currency: c[1], currencySymbol: c[5], decimals: F.currencyInfo(c[1]).decimals,
     timeZone: c[2], dateFormat: c[4], phoneCode: c[3], contributionAmount: 0, frequency: 'monthly', dueDay: 1,
@@ -395,9 +484,9 @@ function settingsForm(isNew) {
       <button class="btn block" id="cat-add">${t('addCategory')}</button>`}
     <div class="btnrow"><button class="btn primary big" id="save">${isNew ? t('createSociety') : t('save')}</button>
     ${isNew ? '' : `<a class="btn" href="#/more">${t('cancel')}</a>`}</div>
-    ${isNew ? `<p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` + signOutBtn() : ''}</section>`);
+    ${isNew ? `<button class="btn block" id="set-back">${t('back')}</button>` : ''}</section>`);
 
-  if (isNew) { wireSignOut(); $('#restore-link').onclick = ev => { ev.preventDefault(); restoreScreen(); }; }
+  if (isNew) $('#set-back').onclick = pickSociety;
   if (!locked) {
     $('#s-country').onchange = e => {
       const c = COUNTRIES.find(x => x[0] === e.target.value); if (!c) return;
@@ -468,26 +557,32 @@ async function createSociety() {
   if (!navigator.onLine) return toast(t('needsNet'));
   const btn = $('#save'); btn.disabled = true;
   d.currentYear = F.yearLabelFor(F.today(d.timeZone), d.yearStartMonth);
+  const sid = newCode();
   try {
-    // A transaction makes sure only one person can ever become the first Admin.
-    await runTransaction(db, async tx => {
-      const sref = doc(db, 'society', 'settings');
-      if ((await tx.get(sref)).exists()) throw new Error('taken');
-      const logId = addLog(tx, 'setup', d.name);
-      tx.set(sref, { ...d, firstAdminEmail: S.email, adminEmails: [S.email], currencyLocked: false, version: 1, createdAt: serverTimestamp(), logId });
-      tx.set(doc(db, 'access', S.email), { email: S.email, name: adminName, role: 'admin', memberId: null, active: true, logId, updatedAt: serverTimestamp() });
-      tx.set(doc(db, 'summary', 'counters'), { memberSeq: 0 });
-      tx.set(doc(db, 'summary', 'memberIndex'), { m: {} });
-    });
-    location.hash = '#/home';
+    const at = (...path) => doc(db, 'societies', sid, ...path);
+    const b = startBatch(sid, d.name);
+    const log = doc(collection(db, 'societies', sid, 'log'));
+    b.set(log, { action: 'setup', detail: d.name, by: S.email, at: serverTimestamp() });
+    b.set(at('society', 'settings'), { ...d, firstAdminEmail: S.email, adminEmails: [S.email], currencyLocked: false, version: 1, createdAt: serverTimestamp(), logId: log.id });
+    b.set(at('access', S.email), { email: S.email, name: adminName, role: 'admin', memberId: null, active: true, logId: log.id, updatedAt: serverTimestamp() });
+    b.set(at('summary', 'counters'), { memberSeq: 0, active: 0 });
+    b.set(at('summary', 'memberIndex'), { m: {} });
+    await b.commit();
+    openSociety(sid);
   } catch (e) {
     btn.disabled = false;
-    // Refused here means another person finished setting up first.
-    const taken = e.message === 'taken' || String(e.code || '').includes('permission-denied');
-    toast(taken ? t('alreadySetUp') : t('notSaved', { reason: friendlyError(e) }));
-    if (taken) showWaiting();
+    toast(startError(e));
   }
 }
+// The first writes of a new society: its name and plan, and this person's own list.
+function startBatch(sid, name) {
+  const b = writeBatch(db);
+  b.set(doc(db, 'societies', sid), { name, plan: 'free', createdAt: serverTimestamp() });
+  b.set(doc(db, 'people', S.email), { created: arrayUnion(sid) }, { merge: true });
+  b.set(placeOf(S.email, sid), { name, active: true });
+  return b;
+}
+const startError = e => String(e.code || '').includes('permission-denied') ? t('startRefused') : t('notSaved', { reason: friendlyError(e) });
 
 function settingsScreen() { if (!isAdmin()) return go('home'); settingsForm(false); }
 
@@ -497,7 +592,8 @@ function saveSettings() {
   if (S.settings.currencyLocked) ['country', 'currency', 'currencySymbol', 'decimals'].forEach(k => delete d[k]);
   const b = writeBatch(db);
   const logId = addLog(b, 'settingsChanged');
-  b.update(doc(db, 'society', 'settings'), { ...d, version: (S.settings.version || 1) + 1, logId, updatedAt: serverTimestamp() });
+  b.update(D('society', 'settings'), { ...d, version: (S.settings.version || 1) + 1, logId, updatedAt: serverTimestamp() });
+  if (d.name !== S.settings.name) b.update(doc(db, 'societies', S.sid), { name: d.name });
   commit(b, t('saved'), { label: t('navSettings'), check: { path: 'society/settings', field: 'logId', value: logId },
     conflict: { kind: 'settings', path: 'society/settings', data: d, baseVersion: S.settings.version || 1 } });
   go('more');
@@ -558,11 +654,11 @@ async function memberView(id) {
   if (!(canReadAll() || own)) return go('home');
   view(loadingHtml());
   let m, c = null;
-  try { m = await getDoc(doc(db, 'members', id)); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  try { m = await getDoc(D('members', id)); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   if (leftScreen(n0)) return;
   if (!m.exists()) return view(`<p class="pad">${t('memberNotFound')}</p>`);
   if (isStaff() || own) {
-    try { const cs = await getDoc(doc(db, 'memberContacts', id)); if (cs.exists()) c = cs.data(); } catch (e) { /* not on phone */ }
+    try { const cs = await getDoc(D('memberContacts', id)); if (cs.exists()) c = cs.data(); } catch (e) { /* not on phone */ }
   }
   if (leftScreen(n0)) return;
   const d = m.data();
@@ -588,10 +684,10 @@ async function memberForm(id) {
   if (id) {
     view(loadingHtml());
     try {
-      const m = await getDoc(doc(db, 'members', id));
+      const m = await getDoc(D('members', id));
       if (!m.exists()) return view(`<p class="pad">${t('memberNotFound')}</p>`);
       d = m.data();
-      const cs = await getDoc(doc(db, 'memberContacts', id));
+      const cs = await getDoc(D('memberContacts', id));
       if (cs.exists()) c = { ...c, ...cs.data() };
     } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   }
@@ -614,6 +710,12 @@ async function memberForm(id) {
   $('#save').onclick = () => saveMember(id, d, c);
 }
 
+// Active members are counted, because the free plan can have a limit.
+function countStatus(w, id, status) { w.update(D('summary', 'counters'), { active: increment(status === 'active' ? 1 : -1), last: id }); }
+function overFreeLimit(extra) {
+  if (S.config.premiumOn !== true || S.plan === 'premium') return false;
+  return indexRows().filter(r => r.status === 'active').length + extra > (S.config.freeLimit ?? 20);
+}
 async function saveMember(id, d, c) {
   const g = k => $('#m-' + k).value.trim();
   const code = S.settings.phoneCode, errs = [];
@@ -629,6 +731,7 @@ async function saveMember(id, d, c) {
   const regularAmount = rs === '' ? null : F.parseMoney(rs, S.settings.decimals);
   if (Number.isNaN(regularAmount)) errs.push(t('errAmount', { field: t('regularAmount') }));
   if (!id && !$('#m-consent').checked) errs.push(t('errConsent'));
+  if ((!id || (d.status !== 'active' && $('#m-status').value === 'active')) && overFreeLimit(1)) errs.push(t('errFreeLimit', { n: S.config.freeLimit ?? 20 }));
   if (showErrs(errs)) return;
   const contact = { email, phone, nokName, nokPhone, consent: id ? (c.consent ?? true) : true, updatedAt: serverTimestamp() };
 
@@ -636,9 +739,10 @@ async function saveMember(id, d, c) {
     const status = $('#m-status').value;
     const b = writeBatch(db);
     const logId = addLog(b, 'memberChanged', `${F.memberNo(id)} ${name}`);
-    b.update(doc(db, 'members', id), { name, status, joinDate, regularAmount, version: (d.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
-    b.set(doc(db, 'memberContacts', id), contact);
-    b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: idxValue(name, status, regularAmount, joinDate) });
+    b.update(D('members', id), { name, status, joinDate, regularAmount, version: (d.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
+    b.set(D('memberContacts', id), contact);
+    if (status !== d.status) countStatus(b, id, status);
+    b.update(D('summary', 'memberIndex'), { ['m.' + id]: idxValue(name, status, regularAmount, joinDate) });
     const { updatedAt, ...contactData } = contact;
     commit(b, t('saved'), { label: `${t('editMember')}: ${name}`, check: { path: 'members/' + id, field: 'logId', value: logId },
       conflict: { kind: 'member', path: 'members/' + id, data: { name, status, joinDate, regularAmount }, contact: contactData, baseVersion: d.version || 1 } });
@@ -653,17 +757,18 @@ async function saveMember(id, d, c) {
   try {
     markSyncing();
     await runTransaction(db, async tx => {
-      const cref = doc(db, 'summary', 'counters');
+      const cref = D('summary', 'counters');
       const cs = await tx.get(cref);
-      const aref = allowSignIn ? doc(db, 'access', email) : null;
+      const aref = allowSignIn ? D('access', email) : null;
       const acc = aref ? await tx.get(aref) : null;
       const no = (cs.data()?.memberSeq || 0) + 1, mid = 'M' + no;
       const logId = addLog(tx, 'memberAdded', `${F.memberNo(mid)} ${name}`);
-      tx.set(doc(db, 'members', mid), { no, name, status: 'active', joinDate, regularAmount, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
-      tx.set(doc(db, 'memberContacts', mid), contact);
-      tx.update(cref, { memberSeq: no });
-      tx.update(doc(db, 'summary', 'memberIndex'), { ['m.' + mid]: idxValue(name, 'active', regularAmount, joinDate) });
+      tx.set(D('members', mid), { no, name, status: 'active', joinDate, regularAmount, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
+      tx.set(D('memberContacts', mid), contact);
+      tx.update(cref, { memberSeq: no, active: increment(1) });
+      tx.update(D('summary', 'memberIndex'), { ['m.' + mid]: idxValue(name, 'active', regularAmount, joinDate) });
       if (aref) {
+        if (!acc.exists()) tx.set(placeOf(email, S.sid), { name: S.settings.name, active: true });
         if (!acc.exists()) tx.set(aref, { email, name, role: 'member', memberId: mid, active: true, logId, updatedAt: serverTimestamp() });
         else if (!acc.data().memberId) tx.update(aref, { memberId: mid, logId, updatedAt: serverTimestamp() });
       }
@@ -680,7 +785,7 @@ async function saveMember(id, d, c) {
 // ---------- more ----------
 function more() {
   const items = [];
-  if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['import', 'navImport']);
+  if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['invite', 'navInvite'], ['import', 'navImport']);
   if (isApprover()) items.push(['approvals', 'navApprovals']);
   items.push(['reminders', 'navReminders'], ['notes', 'navNotes']);
   if (isAdmin()) items.push(['yearend', 'navYearEnd'], ['backup', 'navBackup'], ['conflicts', 'navConflicts']);
@@ -688,11 +793,15 @@ function more() {
   if (failedN) items.unshift(['notsaved', 'navNotSaved']);
   if (canReadAll()) items.push(['cashbook', 'navCashbook'], ['reports', 'navReports']);
   if (canSeeLog()) items.push(['log', 'navLog']);
-  view(`<section class="card"><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p></section>
+  items.push(isAdmin() ? ['deletesociety', 'navDeleteSociety'] : ['leave', 'navLeave']);
+  view(`<section class="card"><p><strong>${esc(S.settings.name)}</strong></p><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p>
+    ${S.config.premiumOn === true && S.plan ? `<p class="muted">${t('planLine', { plan: t('plan_' + S.plan) })}</p>` : ''}
+    <button class="btn block" id="switch">${t('switchSociety')}</button></section>
     ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}${r === 'notsaved' ? ' (' + failedN + ')' : ''}</span></a></li>`).join('')}</ul>` : ''}
     <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>
-      <p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a> · <a href="delete-data.html">${t('deleteLink')}</a></p>${signOutBtn()}</section>`);
+      <p class="muted small">${t('recordsOnly')}</p>${linksHtml()}${signOutBtn()}</section>`);
   wireSignOut();
+  $('#switch').onclick = () => { localStorage.removeItem(lastKey()); history.replaceState(null, '', location.pathname); pickSociety(); };
 }
 
 // ---------- people and access (Admin only) ----------
@@ -708,7 +817,7 @@ function users() {
 async function loadUsers() {
   const cons = [orderBy('name'), ...(usersCursor ? [startAfter(usersCursor)] : []), limit(50)];
   let s;
-  try { s = await getDocs(query(collection(db, 'access'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
+  try { s = await getDocs(query(C('access'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
   const el = $('#ulist'); if (!el) return;
   el.insertAdjacentHTML('beforeend', s.docs.map(x => {
     const d = x.data();
@@ -725,7 +834,7 @@ async function userEdit(emailArg) {
   let d = { email: '', name: '', role: 'viewer', memberId: null, active: true }, existing = false;
   if (emailArg) {
     view(loadingHtml());
-    try { const s = await getDoc(doc(db, 'access', emailArg)); if (s.exists()) { d = { ...d, ...s.data(), email: emailArg }; existing = true; } }
+    try { const s = await getDoc(D('access', emailArg)); if (s.exists()) { d = { ...d, ...s.data(), email: emailArg }; existing = true; } }
     catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   } else if (S.pendingReq) { d.email = S.pendingReq.email; d.name = S.pendingReq.name; }
   if (leftScreen(n0)) return;
@@ -756,7 +865,7 @@ async function saveAccess(existing, old) {
 
   if (!existing) { // never overwrite someone who already has an entry
     try {
-      const s = await getDoc(doc(db, 'access', email));
+      const s = await getDoc(D('access', email));
       if (s.exists()) { toast(t('accessExists')); return go('user-edit/' + encodeURIComponent(email)); }
     } catch (e) { /* offline: carry on */ }
   }
@@ -771,11 +880,12 @@ async function saveAccess(existing, old) {
   }
   const b = writeBatch(db);
   const logId = addLog(b, existing ? 'accessChanged' : 'accessGiven', `${email}: ${t('role_' + newRole)}${active ? '' : ' (' + t('noAccess') + ')'}`);
-  b.set(doc(db, 'access', email), { email, name, role: newRole, memberId, active, logId, updatedAt: serverTimestamp() });
+  b.set(D('access', email), { email, name, role: newRole, memberId, active, logId, updatedAt: serverTimestamp() });
+  b.set(placeOf(email, S.sid), { name: S.settings.name, active });
   if (admins.join() !== before.join()) {
-    b.update(doc(db, 'society', 'settings'), { adminEmails: admins, version: (S.settings.version || 1) + 1, logId, updatedAt: serverTimestamp() });
+    b.update(D('society', 'settings'), { adminEmails: admins, version: (S.settings.version || 1) + 1, logId, updatedAt: serverTimestamp() });
   }
-  if (S.pendingReq && S.pendingReq.email === email) b.update(doc(db, 'requests', email), { handled: true });
+  if (S.pendingReq && S.pendingReq.email === email) b.update(D('requests', email), { handled: true });
   S.pendingReq = null;
   commit(b, t('saved'));
   go('users');
@@ -786,7 +896,7 @@ async function requests() {
   if (!isAdmin()) return go('home');
   view(loadingHtml());
   let snap;
-  try { snap = await getDocs(query(collection(db, 'requests'), where('handled', '==', false), limit(50))); }
+  try { snap = await getDocs(query(C('requests'), where('handled', '==', false), limit(50))); }
   catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   if (leftScreen(n0)) return;
   const rows = snap.docs.map(x => x.data({ serverTimestamps: 'estimate' }));
@@ -799,7 +909,7 @@ async function requests() {
   $$('[data-dismiss]').forEach(b => {
     b.onclick = () => {
       const r = rows[+b.dataset.dismiss], w = writeBatch(db);
-      w.update(doc(db, 'requests', r.email), { handled: true });
+      w.update(D('requests', r.email), { handled: true });
       commit(w); b.closest('li').remove();
     };
   });
@@ -817,7 +927,7 @@ function logScreen() {
 async function loadLog() {
   const cons = [orderBy('at', 'desc'), ...(logCursor ? [startAfter(logCursor)] : []), limit(30)];
   let s;
-  try { s = await getDocs(query(collection(db, 'log'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
+  try { s = await getDocs(query(C('log'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
   const el = $('#loglist'); if (!el) return;
   if (!s.docs.length && !logCursor) el.innerHTML = `<li class="empty">${t('noLog')}</li>`;
   el.insertAdjacentHTML('beforeend', s.docs.map(x => {
@@ -906,7 +1016,7 @@ function writeMoney(w, acc, lastEntry, lastPaid) {
   }
   if (lastPaid) (data.b[lastPaid.id] = data.b[lastPaid.id] || {}).l = lastPaid.value;
   if (acc.rm) { data.rm = {}; for (const k in acc.rm) data.rm[k] = increment(acc.rm[k]); }
-  w.set(doc(db, 'summary', 'money'), data, { merge: true });
+  w.set(D('summary', 'money'), data, { merge: true });
 }
 function applyMoney(w, e, sign, lastEntry) {
   const acc = { t: {}, b: {} };
@@ -915,7 +1025,7 @@ function applyMoney(w, e, sign, lastEntry) {
   writeMoney(w, acc, lastEntry || e.receiptNo, lastPaid);
 }
 function lockCurrency(w) {
-  if (!S.settings.currencyLocked) w.update(doc(db, 'society', 'settings'), { currencyLocked: true });
+  if (!S.settings.currencyLocked) w.update(D('society', 'settings'), { currencyLocked: true });
 }
 
 const typeLabel = e => e.type === 'contribution' ? t(e.category === 'shares' ? 'type_shares' : 'type_contribution')
@@ -949,7 +1059,7 @@ function savings() {
   entriesCursor = null;
   $('#emore').onclick = loadEntries;
   loadEntries();
-  getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50)))
+  getDocs(query(C('entries'), where('status', '==', 'pending'), limit(50)))
     .then(s => { const el = $('#pendSum'); if (el) el.textContent = t('pendingCount', { n: s.size }); })
     .catch(() => { const el = $('#pendSum'); if (el) el.textContent = ''; });
 }
@@ -965,7 +1075,7 @@ function savingsTotals() {
 async function loadEntries() {
   const cons = [orderBy('createdAt', 'desc'), ...(entriesCursor ? [startAfter(entriesCursor)] : []), limit(20)];
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
+  try { s = await getDocs(query(C('entries'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
   const el = $('#elist'); if (!el) return;
   if (!s.docs.length && !entriesCursor) el.innerHTML = `<li class="empty">${t('noEntries')}</li>`;
   el.insertAdjacentHTML('beforeend', s.docs.map(d => entryRow(d.data({ serverTimestamps: 'estimate' }))).join(''));
@@ -1042,7 +1152,7 @@ function saveEntry(kind, r) {
   const e = baseEntry(kind, { category, memberId: r.id, memberName: r.name, amount, account, bankRef, date, note, status: kind === 'withdrawal' ? 'pending' : 'approved' });
   const b = writeBatch(db);
   lockCurrency(b);
-  b.set(doc(db, 'entries', e.receiptNo), e);
+  b.set(D('entries', e.receiptNo), e);
   if (e.status === 'approved') applyMoney(b, e, 1);
   addLog(b, 'entry_' + kind, `${e.receiptNo} ${r.name} ${F.money(amount)}`);
   commit(b, e.status === 'pending' ? t('sentForApproval') : t('saved'), entryJournal(e));
@@ -1083,7 +1193,7 @@ async function receiptView(no) {
   if (!no) return go('savings');
   view(loadingHtml());
   let e = null;
-  try { const s = await getDoc(doc(db, 'entries', no)); if (s.exists()) e = s.data({ serverTimestamps: 'estimate' }); } catch (err) { /* offline */ }
+  try { const s = await getDoc(D('entries', no)); if (s.exists()) e = s.data({ serverTimestamps: 'estimate' }); } catch (err) { /* offline */ }
   if (!e && S.lastReceipt && S.lastReceipt.receiptNo === no) e = S.lastReceipt;
   if (leftScreen(n0)) return;
   if (!e) return view(`<p class="pad">${t('receiptNotFound')}</p>`);
@@ -1092,7 +1202,7 @@ async function receiptView(no) {
   let wa = '';
   if (isStaff() && e.memberId) {
     try {
-      const c = await getDoc(doc(db, 'memberContacts', e.memberId));
+      const c = await getDoc(D('memberContacts', e.memberId));
       const ph = c.exists() ? c.data().phone : '';
       if (ph) wa = 'https://wa.me/' + ph.replace(/\D/g, '') + '?text=' + encodeURIComponent(receiptText(e));
     } catch (err) { /* offline */ }
@@ -1120,7 +1230,7 @@ async function receiptView(no) {
       const r = baseEntry('reversal', { category: e.category, origType: e.type, memberId: e.memberId, memberName: e.memberName, amount: e.amount,
         account: e.account, date: F.today(), note: reason, status: 'pending', reverses: e.receiptNo, loanId: e.loanId, interest: e.interest });
       const b = writeBatch(db);
-      b.set(doc(db, 'entries', r.receiptNo), r);
+      b.set(D('entries', r.receiptNo), r);
       addLog(b, 'entry_reversal', `${r.receiptNo} → ${e.receiptNo} ${F.money(e.amount)}`);
       commit(b, t('sentForApproval'));
       S.lastReceipt = { ...r, createdAt: null };
@@ -1135,7 +1245,7 @@ async function approvals() {
   if (!canReadAll()) return go('home');
   view(loadingHtml());
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))); }
+  try { s = await getDocs(query(C('entries'), where('status', '==', 'pending'), limit(50))); }
   catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   if (leftScreen(n0)) return;
   const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date));
@@ -1156,25 +1266,25 @@ async function approvals() {
 async function decide(e, approve, btn) {
   if (!approve && !confirm(t('confirmReject'))) return;
   const b = writeBatch(db);
-  b.update(doc(db, 'entries', e.receiptNo), { status: approve ? 'approved' : 'rejected', approvedBy: S.email, approvedAt: serverTimestamp() });
+  b.update(D('entries', e.receiptNo), { status: approve ? 'approved' : 'rejected', approvedBy: S.email, approvedAt: serverTimestamp() });
   if (approve) {
     if (e.type === 'reversal') {
       let o = null;
-      try { const os = await getDoc(doc(db, 'entries', e.reverses)); if (os.exists()) o = os.data(); } catch (x) { /* offline */ }
+      try { const os = await getDoc(D('entries', e.reverses)); if (os.exists()) o = os.data(); } catch (x) { /* offline */ }
       if (!o) return toast(t('errNotOnPhone'));
       if (o.reversedBy) return toast(t('alreadyReversed'));
       applyMoney(b, o, -1, e.receiptNo);
-      b.update(doc(db, 'entries', e.reverses), { reversedBy: e.receiptNo });
+      b.update(D('entries', e.reverses), { reversedBy: e.receiptNo });
       if (o.type === 'repayment') {
-        b.update(doc(db, 'loans', o.loanId), { repaid: increment(-o.amount), lastEntry: e.receiptNo, status: 'active' });
+        b.update(D('loans', o.loanId), { repaid: increment(-o.amount), lastEntry: e.receiptNo, status: 'active' });
         setLoanIdx(b, o.loanId, 'active');
       } else if (o.type === 'disbursement') {
-        b.update(doc(db, 'loans', o.loanId), { status: 'cancelled', lastEntry: e.receiptNo });
+        b.update(D('loans', o.loanId), { status: 'cancelled', lastEntry: e.receiptNo });
         setLoanIdx(b, o.loanId, 'cancelled');
       }
     } else if (e.type === 'writeoff') {
       applyMoney(b, e, 1);
-      b.update(doc(db, 'loans', e.loanId), { status: 'writtenOff', lastEntry: e.receiptNo });
+      b.update(D('loans', e.loanId), { status: 'writtenOff', lastEntry: e.receiptNo });
       setLoanIdx(b, e.loanId, 'writtenOff');
     } else applyMoney(b, e, 1);
   }
@@ -1209,7 +1319,7 @@ function owing() {
 async function loadPassbook(id) {
   const el = $('#passbook'); if (!el) return;
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', id), limit(500))); }
+  try { s = await getDocs(query(C('entries'), where('memberId', '==', id), limit(500))); }
   catch (e) { el.innerHTML = errBox(e); return; }
   const ms = x => (x && x.toMillis ? x.toMillis() : 0);
   const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' }))
@@ -1313,6 +1423,7 @@ async function runImport() {
   if (!importRows || !importRows.length) return;
   if (!$('#imp-consent').checked) return toast(t('errConsent'));
   if (!navigator.onLine) return toast(t('needsNet'));
+  if (overFreeLimit(importRows.filter(x => !x.memberId).length)) return toast(t('errFreeLimit', { n: S.config.freeLimit ?? 20 }));
   const btn = $('#impgo'); btn.disabled = true;
   const today = F.today(), CHUNK = 40;
   let done = 0;
@@ -1321,7 +1432,7 @@ async function runImport() {
     for (let i = 0; i < importRows.length; i += CHUNK) {
       const chunk = importRows.slice(i, i + CHUNK);
       await runTransaction(db, async tx => {
-        const cref = doc(db, 'summary', 'counters');
+        const cref = D('summary', 'counters');
         const cs = await tx.get(cref);
         const startSeq = (cs.data() && cs.data().memberSeq) || 0;
         let seq = startSeq, lastEntry = null;
@@ -1331,22 +1442,22 @@ async function runImport() {
           let mid = row.memberId;
           if (!mid) {
             seq++; mid = 'M' + seq;
-            tx.set(doc(db, 'members', mid), { no: seq, name: row.name, status: 'active', joinDate: row.joinDate, regularAmount: null, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
-            tx.set(doc(db, 'memberContacts', mid), { email: row.email, phone: row.phone, nokName: row.nokName, nokPhone: row.nokPhone, consent: true, updatedAt: serverTimestamp() });
+            tx.set(D('members', mid), { no: seq, name: row.name, status: 'active', joinDate: row.joinDate, regularAmount: null, version: 1, createdAt: serverTimestamp(), createdBy: S.email, updatedAt: serverTimestamp(), logId });
+            tx.set(D('memberContacts', mid), { email: row.email, phone: row.phone, nokName: row.nokName, nokPhone: row.nokPhone, consent: true, updatedAt: serverTimestamp() });
             idx['m.' + mid] = idxValue(row.name, 'active', null, row.joinDate);
           }
           for (const [cat, amt] of [['savings', row.sav], ['shares', row.shr]]) {
             if (!(amt > 0)) continue;
             const e = baseEntry('opening', { category: cat, memberId: mid, memberName: row.name, amount: amt, account: 'none', date: today, note: t('importNote'), status: 'approved' });
-            tx.set(doc(db, 'entries', e.receiptNo), e);
+            tx.set(D('entries', e.receiptNo), e);
             addMoney(acc, e, 1);
             lastEntry = e.receiptNo;
           }
         }
-        if (seq !== startSeq) tx.update(cref, { memberSeq: seq });
-        if (Object.keys(idx).length) tx.update(doc(db, 'summary', 'memberIndex'), idx);
+        if (seq !== startSeq) tx.update(cref, { memberSeq: seq, active: increment(seq - startSeq) });
+        if (Object.keys(idx).length) tx.update(D('summary', 'memberIndex'), idx);
         if (lastEntry) {
-          if (!S.settings.currencyLocked) tx.update(doc(db, 'society', 'settings'), { currencyLocked: true });
+          if (!S.settings.currencyLocked) tx.update(D('society', 'settings'), { currencyLocked: true });
           writeMoney(tx, acc, lastEntry, null);
         }
       });
@@ -1374,7 +1485,7 @@ function saveOpeningCash() {
   for (const [account, amt] of [['cash', cash], ['bank', bank]]) {
     if (!amt) continue;
     const e = baseEntry('openingCash', { amount: amt, account, date: F.today(), note: t('openingCashTitle'), status: 'approved' });
-    b.set(doc(db, 'entries', e.receiptNo), e);
+    b.set(D('entries', e.receiptNo), e);
     addMoney(acc, e, 1);
     last = e.receiptNo;
   }
@@ -1418,11 +1529,11 @@ const loanRows = () => Object.entries(S.loanIndex || {}).map(([id, v]) => liPars
 function setLoanIdx(w, loanId, status, extra = {}) {
   const L = loanRows().find(r => r.loanId === loanId);
   if (!L) return;
-  w.set(doc(db, 'summary', 'loanIndex'), { l: { [loanId]: liValue({ ...L, ...extra, status }) } }, { merge: true });
+  w.set(D('summary', 'loanIndex'), { l: { [loanId]: liValue({ ...L, ...extra, status }) } }, { merge: true });
 }
 function watchLoans() {
   if (S.loanSub) return;
-  S.loanSub = onSnapshot(doc(db, 'summary', 'loanIndex'), snap => {
+  S.loanSub = onSnapshot(D('summary', 'loanIndex'), snap => {
     const first = S.loanIndex == null;
     S.loanIndex = snap.exists() ? (snap.data().l || {}) : {};
     if (['home', 'loans', 'reminders'].includes(S.route) || (first && ['repayment', 'apply', 'yearend'].includes(S.route))) route();
@@ -1497,7 +1608,7 @@ async function myLoans() {
 }
 async function loadMemberLoans(mid, el) {
   let s;
-  try { s = await getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50))); }
+  try { s = await getDocs(query(C('loans'), where('memberId', '==', mid), limit(50))); }
   catch (e) { if (el) el.innerHTML = errBox(e); return null; }
   const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => ((b.appliedAt && b.appliedAt.toMillis()) || 0) - ((a.appliedAt && a.appliedAt.toMillis()) || 0));
   if (el) el.innerHTML = list.length ? `<ul class="list mt">${list.map(L => `<li><a href="#/loan/${esc(L.loanId)}" class="erow"><span class="grow">
@@ -1518,11 +1629,11 @@ async function applyForm(arg) {
   const st = S.settings;
   let idx = S.index, openLoan = null, savingsBal = 0;
   try {
-    if (!idx) { const s = await getDoc(doc(db, 'summary', 'memberIndex')); idx = s.exists() ? (s.data().m || {}) : {}; }
+    if (!idx) { const s = await getDoc(D('summary', 'memberIndex')); idx = s.exists() ? (s.data().m || {}) : {}; }
     if (isMember) {
       const [ls, es] = await Promise.all([
-        getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50))),
-        getDocs(query(collection(db, 'entries'), where('memberId', '==', mid), limit(500)))]);
+        getDocs(query(C('loans'), where('memberId', '==', mid), limit(50))),
+        getDocs(query(C('entries'), where('memberId', '==', mid), limit(500)))]);
       openLoan = ls.docs.map(d => d.data()).find(l => OPEN.includes(l.status)) || null;
       es.docs.map(d => d.data()).filter(e => e.status === 'approved').forEach(e => {
         const base = e.type === 'reversal' ? { type: e.origType, category: e.category, amount: e.amount, account: 'none' } : { ...e, account: 'none' };
@@ -1587,9 +1698,9 @@ async function applyForm(arg) {
       appliedAt: serverTimestamp(), version: 1
     };
     const b = writeBatch(db);
-    b.set(doc(db, 'loans', L.loanId), L);
-    b.set(doc(db, 'loanLocks', mid), { loanId: L.loanId });
-    b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '' }) } }, { merge: true });
+    b.set(D('loans', L.loanId), L);
+    b.set(D('loanLocks', mid), { loanId: L.loanId });
+    b.set(D('summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '' }) } }, { merge: true });
     addLog(b, 'loanApplied', `${me.name} ${F.money(c.p)}`);
     commit(b, t('applicationSent'), { label: `${t('newApplication')}: ${me.name} ${F.money(c.p)}`, check: { path: 'loans/' + L.loanId } });
     go('loan/' + L.loanId);
@@ -1602,7 +1713,7 @@ async function loanView(id) {
   if (!id) return go('loans');
   view(loadingHtml());
   let L = null;
-  try { const s = await getDoc(doc(db, 'loans', id)); if (s.exists()) L = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  try { const s = await getDoc(D('loans', id)); if (s.exists()) L = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
   if (leftScreen(n0)) return;
   if (!L) return view(`<p class="pad">${t('loanNotFound')}</p>`);
   const own = S.access.memberId === L.memberId;
@@ -1679,7 +1790,7 @@ async function loanView(id) {
       if (!reason) return toast(t('errReason'));
       const e = baseEntry('writeoff', { memberId: L.memberId, memberName: L.memberName, amount: state.outstanding, loanId: L.loanId, account: 'none', date: F.today(), note: reason, status: 'pending' });
       const b = writeBatch(db);
-      b.set(doc(db, 'entries', e.receiptNo), e);
+      b.set(D('entries', e.receiptNo), e);
       addLog(b, 'entry_writeoff', `${L.memberName} ${F.money(e.amount)}`);
       commit(b, t('sentForApproval'));
       S.lastReceipt = { ...e, createdAt: null };
@@ -1688,7 +1799,7 @@ async function loanView(id) {
   };
   // entries for this loan
   try {
-    const s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', L.memberId), limit(500)));
+    const s = await getDocs(query(C('entries'), where('memberId', '==', L.memberId), limit(500)));
     const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).filter(e => e.loanId === id).sort((a, b) => a.date.localeCompare(b.date));
     const el = $('#lentries');
     if (el) el.innerHTML = list.length ? list.map(e => entryRow(e, '', false)).join('') : `<li class="empty">${t('noEntries')}</li>`;
@@ -1699,8 +1810,8 @@ function decideLoan(L, approve, reason) {
   const b = writeBatch(db), status = approve ? 'approved' : 'rejected';
   const upd = { status, approvedBy: S.email, approvedAt: serverTimestamp() };
   if (!approve) upd.rejectReason = reason || '';
-  b.update(doc(db, 'loans', L.loanId), upd);
-  b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '', status, approvedBy: S.email }) } }, { merge: true });
+  b.update(D('loans', L.loanId), upd);
+  b.set(D('summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: '', status, approvedBy: S.email }) } }, { merge: true });
   addLog(b, approve ? 'loanApproved' : 'loanRejected', `${L.memberName} ${F.money(L.principal)}`);
   commit(b, approve ? t('approvedMsg') : t('rejectedMsg'));
   go('loans');
@@ -1714,10 +1825,10 @@ function payOut(L) {
   const e = baseEntry('disbursement', { memberId: L.memberId, memberName: L.memberName, amount: L.principal, interest: L.interest, loanId: L.loanId, account, bankRef, date, status: 'approved' });
   const b = writeBatch(db);
   lockCurrency(b);
-  b.set(doc(db, 'entries', e.receiptNo), e);
+  b.set(D('entries', e.receiptNo), e);
   applyMoney(b, e, 1);
-  b.update(doc(db, 'loans', L.loanId), { status: 'active', disbursedBy: S.email, disbursedAt: serverTimestamp(), disburseDate: date, lastEntry: e.receiptNo });
-  b.set(doc(db, 'summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: date, status: 'active' }) } }, { merge: true });
+  b.update(D('loans', L.loanId), { status: 'active', disbursedBy: S.email, disbursedAt: serverTimestamp(), disburseDate: date, lastEntry: e.receiptNo });
+  b.set(D('summary', 'loanIndex'), { l: { [L.loanId]: liValue({ ...L, start: date, status: 'active' }) } }, { merge: true });
   addLog(b, 'entry_disbursement', `${e.receiptNo} ${L.memberName} ${F.money(L.principal)}`);
   commit(b, t('saved'), entryJournal(e));
   S.lastReceipt = { ...e, createdAt: null };
@@ -1758,9 +1869,9 @@ function repayForm(mid) {
     const status = st.outstanding - amount <= 0 ? 'repaid' : 'active';
     const b = writeBatch(db);
     lockCurrency(b);
-    b.set(doc(db, 'entries', e.receiptNo), e);
+    b.set(D('entries', e.receiptNo), e);
     applyMoney(b, e, 1);
-    b.update(doc(db, 'loans', L.loanId), { repaid: increment(amount), lastEntry: e.receiptNo, status });
+    b.update(D('loans', L.loanId), { repaid: increment(amount), lastEntry: e.receiptNo, status });
     if (status === 'repaid') setLoanIdx(b, L.loanId, 'repaid');
     addLog(b, 'entry_repayment', `${e.receiptNo} ${L.memberName} ${F.money(amount)}`);
     commit(b, status === 'repaid' ? t('loanCleared') : t('saved'), entryJournal(e));
@@ -1810,7 +1921,7 @@ async function cashbook(month) {
     <strong>${esc(monthLabel(month))}</strong>${isCurrent ? '<span></span>' : `<a class="btn small" href="#/cashbook/${next.slice(0, 7)}">${esc(monthLabel(next.slice(0, 7)))} ›</a>`}</div>
     <div id="cb">${loadingHtml()}</div>`);
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), where('date', '>=', start), orderBy('date'), limit(5000))); }
+  try { s = await getDocs(query(C('entries'), where('date', '>=', start), orderBy('date'), limit(5000))); }
   catch (e) { const el = $('#cb'); if (el) el.innerHTML = errBox(e); return; }
   const el = $('#cb'); if (!el) return;
   const ms = x => (x && x.toMillis ? x.toMillis() : 0);
@@ -1827,7 +1938,7 @@ async function cashbook(month) {
   const open = { cash: (tt.cash || 0) - after.cash, bank: (tt.bank || 0) - after.bank };
   const close = { cash: open.cash + mon.cashIn - mon.cashOut, bank: open.bank + mon.bankIn - mon.bankOut };
   const rows = inMonth.filter(e => e.account === 'cash' || e.account === 'bank');
-  const placeOf = e => e.type === 'transfer' ? (e.account === 'cash' ? t('cashToBank') : t('bankToCash')) : t(e.account);
+  const placeText = e => e.type === 'transfer' ? (e.account === 'cash' ? t('cashToBank') : t('bankToCash')) : t(e.account);
   el.innerHTML = `<table class="sched cbsum"><thead><tr><th></th><th>${t('cash')}</th><th>${t('bank')}</th></tr></thead><tbody>
       <tr><td>${t('openingLine')}</td><td>${F.money(open.cash)}</td><td>${F.money(open.bank)}</td></tr>
       <tr><td>${t('moneyIn')}</td><td>${F.money(mon.cashIn)}</td><td>${F.money(mon.bankIn)}</td></tr>
@@ -1838,7 +1949,7 @@ async function cashbook(month) {
       <a class="btn block" href="#/cashentry/transfer">${t('moveMoney')}</a>` : ''}
     ${isStaff() ? `<a class="btn block" href="#/monthcheck">${t('monthCheckTitle')}</a>` : ''}
     <h2>${t('entriesThisMonth', { n: rows.length })}</h2>
-    <ul class="list">${rows.length ? rows.map(e => entryRow(e, `<small class="muted">${esc(placeOf(e))}${e.bankRef ? ' · ' + t('refShort') + ' ' + esc(e.bankRef) : ''}</small>`)).join('') : `<li class="empty">${t('noEntries')}</li>`}</ul>`;
+    <ul class="list">${rows.length ? rows.map(e => entryRow(e, `<small class="muted">${esc(placeText(e))}${e.bankRef ? ' · ' + t('refShort') + ' ' + esc(e.bankRef) : ''}</small>`)).join('') : `<li class="empty">${t('noEntries')}</li>`}</ul>`;
 }
 
 function cashEntryForm(kind) {
@@ -1874,7 +1985,7 @@ function cashEntryForm(kind) {
       bankRef: (kind === 'transfer' || account === 'bank') ? $('#e-ref').value.trim() : '', date, note, status });
     const b = writeBatch(db);
     lockCurrency(b);
-    b.set(doc(db, 'entries', e.receiptNo), e);
+    b.set(D('entries', e.receiptNo), e);
     if (status === 'approved') applyMoney(b, e, 1);
     addLog(b, 'entry_' + kind, `${e.receiptNo} ${typeLabel(e)} ${F.money(amount)}`);
     commit(b, status === 'pending' ? t('sentForApproval') : t('saved'), entryJournal(e));
@@ -1907,7 +2018,7 @@ async function monthCheck() {
   $('#mc-save').onclick = () => {
     const v = read();
     if (Number.isNaN(v.c) || Number.isNaN(v.b)) return showErrs([t('errBothAmounts')]);
-    const ref = doc(collection(db, 'checks'));
+    const ref = doc(C('checks'));
     const b = writeBatch(db);
     const rec = { month: F.today().slice(0, 7), date: F.today(), appCash: tt.cash || 0, appBank: tt.bank || 0, actualCash: v.c, actualBank: v.b,
       diffCash: v.c - (tt.cash || 0), diffBank: v.b - (tt.bank || 0), note: $('#mc-note').value.trim(), by: S.email, byName: S.access.name || S.email, at: serverTimestamp() };
@@ -1917,7 +2028,7 @@ async function monthCheck() {
     go('cashbook');
   };
   try {
-    const s = await getDocs(query(collection(db, 'checks'), orderBy('at', 'desc'), limit(12)));
+    const s = await getDocs(query(C('checks'), orderBy('at', 'desc'), limit(12)));
     const el = $('#mc-list'); if (!el) return;
     el.innerHTML = s.docs.length ? s.docs.map(d => {
       const c = d.data({ serverTimestamps: 'estimate' });
@@ -1967,7 +2078,7 @@ function reports() {
 async function buildReport(from, to) {
   const el = $('#rep'); el.innerHTML = loadingHtml();
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), where('date', '>=', from), where('date', '<=', to), orderBy('date'), limit(5000))); }
+  try { s = await getDocs(query(C('entries'), where('date', '>=', from), where('date', '<=', to), orderBy('date'), limit(5000))); }
   catch (e) { el.innerHTML = errBox(e); return; }
   const st = S.settings, list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' }));
   const R = { contrib: 0, shares: 0, fees: {}, interest: 0, income: {}, expense: {}, withdrawals: 0, disbursed: 0, repayments: 0, opening: 0, openingCash: 0, writtenOff: 0, months: {} };
@@ -2061,7 +2172,7 @@ async function buildReport(from, to) {
 
 async function memberStatementCSV(id) {
   let s;
-  try { s = await getDocs(query(collection(db, 'entries'), where('memberId', '==', id), limit(1000))); } catch (e) { return toast(friendlyError(e)); }
+  try { s = await getDocs(query(C('entries'), where('memberId', '==', id), limit(1000))); } catch (e) { return toast(friendlyError(e)); }
   const ms = x => (x && x.toMillis ? x.toMillis() : 0);
   const list = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt));
   let sav = 0;
@@ -2111,9 +2222,9 @@ async function myReminders() {
   view(loadingHtml());
   let idx, es, ls;
   try {
-    [idx, es, ls] = await Promise.all([getDoc(doc(db, 'summary', 'memberIndex')),
-      getDocs(query(collection(db, 'entries'), where('memberId', '==', mid), limit(1000))),
-      getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50)))]);
+    [idx, es, ls] = await Promise.all([getDoc(D('summary', 'memberIndex')),
+      getDocs(query(C('entries'), where('memberId', '==', mid), limit(1000))),
+      getDocs(query(C('loans'), where('memberId', '==', mid), limit(50)))]);
   } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   if (leftScreen(n0)) return;
   const me = parseIdx(mid, (idx.exists() && idx.data().m && idx.data().m[mid]) || '');
@@ -2142,7 +2253,7 @@ const JKEY = 'tb.journal', FKEY = 'tb.failed';
 const SESSION = Math.random().toString(36).slice(2);
 const lsGet = k => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch (e) { return []; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full */ } };
-const failedList = () => lsGet(FKEY).filter(f => f.user === S.email);
+const failedList = () => lsGet(FKEY).filter(f => f.user === S.email && f.sid === S.sid);
 
 function entryJournal(e) {
   return { label: `${typeLabel(e)}${e.memberName ? ' · ' + e.memberName : ''} · ${F.money(e.amount)} (${e.receiptNo})`, check: { path: 'entries/' + e.receiptNo } };
@@ -2150,33 +2261,35 @@ function entryJournal(e) {
 function journalAdd(j) {
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const list = lsGet(JKEY);
-  list.push({ id, j, user: S.email, at: Date.now(), session: SESSION });
+  list.push({ id, j, user: S.email, sid: S.sid, at: Date.now(), session: SESSION });
   lsSet(JKEY, list.slice(-200));
   return id;
 }
 function journalRemove(id) { lsSet(JKEY, lsGet(JKEY).filter(x => x.id !== id)); }
-function writeFailed(j, e) {
+function writeFailed(j, e, sid = S.sid) {
   const list = lsGet(FKEY);
-  list.push({ label: j.label, reason: friendlyError(e), at: Date.now(), user: S.email });
+  list.push({ label: j.label, reason: friendlyError(e), at: Date.now(), user: S.email, sid });
   lsSet(FKEY, list.slice(-100));
   // A refused edit of member details, settings or notes: keep both versions for the Admin.
   if (j.conflict && db) {
     const b = writeBatch(db);
-    b.set(doc(collection(db, 'conflicts')), { ...j.conflict, contact: j.conflict.contact || null, label: j.label,
+    b.set(doc(collection(db, 'societies', sid, 'conflicts')), { ...j.conflict, contact: j.conflict.contact || null, label: j.label,
       by: S.email, byName: (S.access && S.access.name) || S.email, at: serverTimestamp(), resolved: false });
     b.commit().catch(() => {});
   }
 }
 // Changes queued in an earlier session: once the queue has synced, check each one arrived.
 async function journalCheck() {
-  const old = lsGet(JKEY).filter(x => x.session !== SESSION && x.user === S.email);
+  const old = lsGet(JKEY).filter(x => x.session !== SESSION && x.user === S.email && x.sid === S.sid);
+  const sid = S.sid;
   if (!old.length) return;
   try { await waitForPendingWrites(db); } catch (e) { return; }
   for (const x of old) {
+    if (S.sid !== sid) return;
     let ok = true;
     if (x.j.check) {
       try {
-        const s = await getDoc(doc(db, ...x.j.check.path.split('/')));
+        const s = await getDoc(D(...x.j.check.path.split('/')));
         ok = s.exists() && (!x.j.check.field || s.data()[x.j.check.field] === x.j.check.value);
       } catch (e) { continue; } // cannot tell yet; try next time
     }
@@ -2191,7 +2304,7 @@ function notSaved() {
     ${list.length ? `<ul class="list">${list.map((f, i) => `<li class="item"><strong>${esc(f.label)}</strong><br>
       <small class="muted">${F.fmtDateTime(new Date(f.at))} · ${esc(f.reason)}</small></li>`).join('')}</ul>
       <button class="btn block" id="ns-clear">${t('clearList')}</button>` : `<p class="ok">${t('allSaved')}</p>`}`);
-  if ($('#ns-clear')) $('#ns-clear').onclick = () => { lsSet(FKEY, lsGet(FKEY).filter(f => f.user !== S.email)); go('more'); };
+  if ($('#ns-clear')) $('#ns-clear').onclick = () => { lsSet(FKEY, lsGet(FKEY).filter(f => f.user !== S.email || f.sid !== S.sid)); go('more'); };
 }
 
 // ---------- conflicts (Admin) ----------
@@ -2210,14 +2323,14 @@ async function conflicts() {
   if (!isAdmin()) return go('home');
   view(loadingHtml());
   let s;
-  try { s = await getDocs(query(collection(db, 'conflicts'), where('resolved', '==', false), limit(30))); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  try { s = await getDocs(query(C('conflicts'), where('resolved', '==', false), limit(30))); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   const list = s.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
   if (!list.length) return view(`<h1>${t('navConflicts')}</h1><p class="muted">${t('conflictsIntro')}</p><p class="ok">${t('noConflicts')}</p>`);
   const cur = {};
   for (const c of list) {
-    try { const d = await getDoc(doc(db, ...c.path.split('/'))); cur[c.id] = d.exists() ? d.data() : {}; } catch (e) { cur[c.id] = {}; }
+    try { const d = await getDoc(D(...c.path.split('/'))); cur[c.id] = d.exists() ? d.data() : {}; } catch (e) { cur[c.id] = {}; }
     if (c.kind === 'member') {
-      try { const d = await getDoc(doc(db, 'memberContacts', c.path.split('/')[1])); cur[c.id].__contact = d.exists() ? d.data() : {}; } catch (e) { /* offline */ }
+      try { const d = await getDoc(D('memberContacts', c.path.split('/')[1])); cur[c.id].__contact = d.exists() ? d.data() : {}; } catch (e) { /* offline */ }
     }
   }
   if (leftScreen(n0)) return;
@@ -2233,18 +2346,19 @@ async function conflicts() {
           : `<p class="muted">${t('noDifference')}</p>`}
         <div class="btnrow"><button class="btn" data-keep="${i}">${t('keepSaved')}</button>${rows.length ? `<button class="btn primary" data-use="${i}">${t('useOther')}</button>` : ''}</div></section>`;
     }).join('')}`);
-  const resolve = (b, c, how) => b.update(doc(db, 'conflicts', c.id), { resolved: true, resolution: how, resolvedBy: S.email, resolvedAt: serverTimestamp() });
+  const resolve = (b, c, how) => b.update(D('conflicts', c.id), { resolved: true, resolution: how, resolvedBy: S.email, resolvedAt: serverTimestamp() });
   $$('[data-keep]').forEach(btn => { btn.onclick = () => { const c = list[+btn.dataset.keep], b = writeBatch(db); resolve(b, c, 'kept'); commit(b, t('saved')); btn.closest('section').remove(); }; });
   $$('[data-use]').forEach(btn => {
     btn.onclick = () => {
       const c = list[+btn.dataset.use], now = cur[c.id] || {}, b = writeBatch(db);
       const logId = addLog(b, 'conflictSettled', c.label);
-      const ref = doc(db, ...c.path.split('/'));
+      const ref = D(...c.path.split('/'));
       if (c.kind === 'member') {
         const id = c.path.split('/')[1];
         b.update(ref, { ...c.data, version: (now.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
-        if (c.contact) b.set(doc(db, 'memberContacts', id), { ...c.contact, consent: c.contact.consent ?? true, updatedAt: serverTimestamp() });
-        b.update(doc(db, 'summary', 'memberIndex'), { ['m.' + id]: idxValue(c.data.name, c.data.status, c.data.regularAmount, c.data.joinDate) });
+        if (now.status && c.data.status !== now.status) countStatus(b, id, c.data.status);
+        if (c.contact) b.set(D('memberContacts', id), { ...c.contact, consent: c.contact.consent ?? true, updatedAt: serverTimestamp() });
+        b.update(D('summary', 'memberIndex'), { ['m.' + id]: idxValue(c.data.name, c.data.status, c.data.regularAmount, c.data.joinDate) });
       } else if (c.kind === 'settings') {
         const d = { ...c.data };
         if (S.settings.currencyLocked) ['country', 'currency', 'currencySymbol', 'decimals'].forEach(k => delete d[k]);
@@ -2265,7 +2379,7 @@ async function notesScreen() {
   const n0 = S.nav;
   view(loadingHtml());
   let n = null;
-  try { const s = await getDoc(doc(db, 'society', 'notes')); if (s.exists()) n = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline, nothing cached */ }
+  try { const s = await getDoc(D('society', 'notes')); if (s.exists()) n = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline, nothing cached */ }
   if (leftScreen(n0)) return;
   const text = (n && n.text) || '';
   const meta = n && n.updatedByName ? `<p class="muted small">${t('notesUpdated', { name: esc(n.updatedByName), date: n.updatedAt ? F.fmtDateTime(n.updatedAt.toDate()) : t('justNow') })}</p>` : '';
@@ -2279,7 +2393,7 @@ async function notesScreen() {
     const b = writeBatch(db), logId = addLog(b, 'notesChanged');
     const base = (n && n.version) || 0;
     const data = { text: newText, version: base + 1, updatedBy: S.email, updatedByName: S.access.name || S.email, updatedAt: serverTimestamp(), logId };
-    if (n) b.update(doc(db, 'society', 'notes'), data); else b.set(doc(db, 'society', 'notes'), data);
+    if (n) b.update(D('society', 'notes'), data); else b.set(D('society', 'notes'), data);
     commit(b, t('saved'), { label: t('navNotes'), check: { path: 'society/notes', field: 'logId', value: logId },
       conflict: { kind: 'notes', path: 'society/notes', data: { text: newText }, baseVersion: base } });
     n = { ...data, updatedAt: null };
@@ -2312,9 +2426,9 @@ async function yearEnd() {
   let pend, ys, past;
   try {
     [pend, ys, past] = await Promise.all([
-      getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))),
-      getDocs(query(collection(db, 'entries'), where('year', '==', Y), limit(10000))),
-      getDocs(collection(db, 'years'))]);
+      getDocs(query(C('entries'), where('status', '==', 'pending'), limit(50))),
+      getDocs(query(C('entries'), where('year', '==', Y), limit(10000))),
+      getDocs(C('years'))]);
   } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   if (leftScreen(n0)) return;
   const sum = summarise(ys.docs.map(d => d.data()));
@@ -2386,7 +2500,7 @@ async function postDividends(list, pool, Y, to) {
       let last = null;
       for (const x of list.slice(i, i + 200)) {
         const e = baseEntry('dividend', { category: 'savings', memberId: x.r.id, memberName: x.r.name, amount: x.amt, account: 'none', date, note: t('dividendNote', { label: yearLabel(Y) }), status: 'approved' });
-        b.set(doc(db, 'entries', e.receiptNo), e);
+        b.set(D('entries', e.receiptNo), e);
         addMoney(acc, e, 1);
         last = e.receiptNo;
       }
@@ -2413,7 +2527,7 @@ async function closeYear(Y, from, to, sum) {
   if (!confirm(t('confirmCloseYear', { label, next: yearLabel(Y + 1) }))) return;
   const m = S.money || { t: {}, b: {} }, b = writeBatch(db);
   const logId = addLog(b, 'yearClosed', label + (newCur ? ` (${st.currency} → ${newCur.currency} @ ${newCur.rate})` : ''));
-  b.set(doc(db, 'years', String(Y)), { year: Y, label, from, to, currency: st.currency, currencySymbol: st.currencySymbol, decimals: st.decimals,
+  b.set(D('years', String(Y)), { year: Y, label, from, to, currency: st.currency, currencySymbol: st.currencySymbol, decimals: st.decimals,
     totals: m.t || {}, balances: m.b || {}, summary: { income: sum.income, expense: sum.expense, surplus: sum.surplus, dividends: sum.dividends },
     closedBy: S.email, closedByName: S.access.name || S.email, closedAt: serverTimestamp(), logId });
   const upd = { currentYear: Y + 1, currencyLocked: false, version: (st.version || 1) + 1, logId, updatedAt: serverTimestamp() };
@@ -2424,21 +2538,21 @@ async function closeYear(Y, from, to, sum) {
     const nt = {}, nb = {};
     for (const k in (m.t || {})) nt[k] = conv(m.t[k]);
     for (const id in (m.b || {})) { nb[id] = {}; for (const k in m.b[id]) nb[id][k] = k === 'l' ? '' : conv(m.b[id][k]); }
-    b.set(doc(db, 'summary', 'money'), { t: nt, b: nb, rm: {}, lastEntry: 'year-' + (Y + 1) });
+    b.set(D('summary', 'money'), { t: nt, b: nb, rm: {}, lastEntry: 'year-' + (Y + 1) });
     // Member-specific amounts were in the old currency: they go back to the society amount.
     const custom = indexRows().filter(r => r.regular != null);
     if (custom.length > 300) return toast(t('tooManyCustom'));
     const idx = {};
     for (const r of custom) {
       let md = null;
-      try { const ms = await getDoc(doc(db, 'members', r.id)); md = ms.exists() ? ms.data() : null; } catch (e) { /* skip */ }
+      try { const ms = await getDoc(D('members', r.id)); md = ms.exists() ? ms.data() : null; } catch (e) { /* skip */ }
       if (!md) continue;
-      b.update(doc(db, 'members', r.id), { regularAmount: null, version: (md.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
+      b.update(D('members', r.id), { regularAmount: null, version: (md.version || 1) + 1, updatedAt: serverTimestamp(), updatedBy: S.email, logId });
       idx['m.' + r.id] = idxValue(r.name, r.status, null, r.joinDate);
     }
-    if (Object.keys(idx).length) b.update(doc(db, 'summary', 'memberIndex'), idx);
+    if (Object.keys(idx).length) b.update(D('summary', 'memberIndex'), idx);
   }
-  b.update(doc(db, 'society', 'settings'), upd);
+  b.update(D('society', 'settings'), upd);
   commit(b, t('yearClosedMsg', { label, next: yearLabel(Y + 1) }));
   go('home');
 }
@@ -2448,7 +2562,7 @@ async function yearView(y) {
   if (!canReadAll()) return go('home');
   view(loadingHtml());
   let d = null;
-  try { const s = await getDoc(doc(db, 'years', String(y))); if (s.exists()) d = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  try { const s = await getDoc(D('years', String(y))); if (s.exists()) d = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
   if (leftScreen(n0)) return;
   if (!d) return view(`<p class="pad">${t('yearNotFound')}</p>`);
   const cfg = { currencySymbol: d.currencySymbol, decimals: d.decimals };
@@ -2523,7 +2637,7 @@ async function decryptBackup(buf, pass) {
 
 function backupScreen() {
   if (!isAdmin()) return go('home');
-  const last = localStorage.getItem('tb.lastBackup');
+  const last = localStorage.getItem('tb.lastBackup.' + S.sid);
   view(`<section class="card"><h1>${t('navBackup')}</h1><p>${t('backupIntro')}</p>
     ${last ? `<p class="muted">${t('lastBackup', { date: F.fmtDateTime(new Date(+last)) })}</p>` : ''}<div id="errs"></div>
     ${field(t('passphrase'), `<input id="bk-p1" type="password" autocomplete="new-password">`, t('passphraseHint'))}
@@ -2543,8 +2657,8 @@ function backupScreen() {
       for (const c of BACKUP_COLLS) {
         btn.textContent = t('backupReading', { what: c });
         // These two hold a few fixed records, which the rules let us open only by name.
-        const docs = FIXED_DOCS[c] ? (await Promise.all(FIXED_DOCS[c].map(id => getDoc(doc(db, c, id))))).filter(d => d.exists())
-          : (await getDocs(collection(db, c))).docs;
+        const docs = FIXED_DOCS[c] ? (await Promise.all(FIXED_DOCS[c].map(id => getDoc(D(c, id))))).filter(d => d.exists())
+          : (await getDocs(C(c))).docs;
         data.collections[c] = docs.map(d => [d.id, toPlain(d.data())]);
         n += docs.length;
       }
@@ -2552,7 +2666,7 @@ function backupScreen() {
       const bytes = await encryptBackup(data, p1);
       const name = `thriftbox-backup-${F.today()}.tbx`;
       const file = new File([bytes], name, { type: 'application/octet-stream' });
-      localStorage.setItem('tb.lastBackup', String(Date.now()));
+      localStorage.setItem('tb.lastBackup.' + S.sid, String(Date.now()));
       const b = writeBatch(db); addLog(b, 'backupMade', t('backupCount', { n })); commit(b);
       btn.textContent = t('makeBackup'); btn.disabled = false;
       $('#bk-out').innerHTML = `<p class="ok">${t('backupReady', { n, size: Math.ceil(bytes.length / 1024) })}</p>
@@ -2574,8 +2688,8 @@ function restoreScreen() {
     ${field(t('chooseBackup'), `<input type="file" id="rs-file" accept=".tbx,application/octet-stream">`)}
     ${field(t('passphrase'), `<input id="rs-pass" type="password" autocomplete="off">`)}
     <button class="btn primary big block" id="rs-open">${t('openBackup')}</button><div id="rs-out"></div>
-    <a class="btn block" href="#" id="rs-back">${t('backToSetup')}</a></section>`);
-  $('#rs-back').onclick = ev => { ev.preventDefault(); showSetup(); };
+    <a class="btn block" href="#" id="rs-back">${t('back')}</a></section>`);
+  $('#rs-back').onclick = ev => { ev.preventDefault(); pickSociety(); };
   $('#rs-open').onclick = async () => {
     const f = $('#rs-file').files[0], pass = $('#rs-pass').value;
     if (!f || !pass) return showErrs([t('errChooseFile')]);
@@ -2596,21 +2710,26 @@ async function runRestore(data, settings, count) {
   if (!navigator.onLine) return toast(t('needsNet'));
   if (!confirm(t('confirmRestore'))) return;
   const btn = $('#rs-go'); btn.disabled = true;
-  const sref = doc(db, 'society', 'settings');
+  closeSociety();
+  const sid = newCode();
+  S.sid = sid;
+  const sref = D('society', 'settings');
   S.restoring = true;
   try {
     const mine = (data.collections.access || []).find(([id]) => id === S.email);
-    await runTransaction(db, async tx => {
-      if ((await tx.get(sref)).exists()) throw new Error(t('errNotEmpty'));
-      tx.set(sref, { ...settings, restoring: true, restoreBy: S.email });
-      tx.set(doc(db, 'access', S.email), mine ? fromPlain(mine[1]) : { email: S.email, name: S.email, role: 'admin', memberId: null, active: true, logId: null, updatedAt: serverTimestamp() });
-    });
+    const first = startBatch(sid, String(settings.name || '').slice(0, 100) || 'ThriftBox');
+    first.set(sref, { ...settings, restoring: true, restoreBy: S.email });
+    first.set(D('access', S.email), { ...(mine ? fromPlain(mine[1]) : { email: S.email, name: S.email, memberId: null, logId: null, updatedAt: serverTimestamp() }), role: 'admin', active: true });
+    await first.commit();
     let b = writeBatch(db), inBatch = 0, done = 0;
     for (const [coll, list] of Object.entries(data.collections)) {
       if (!BACKUP_COLLS.includes(coll)) continue;
       for (const [id, d] of list) {
         if (coll === 'society' && id === 'settings') continue;
-        b.set(doc(db, coll, id), fromPlain(d));
+        const x = fromPlain(d);
+        if (coll === 'access') { if (id === S.email) continue; b.set(placeOf(id, sid), { name: settings.name, active: x.active === true }); inBatch++; }
+        if (coll === 'summary' && id === 'counters') x.active = (data.collections.members || []).filter(([, m]) => m.status === 'active').length;
+        b.set(D(coll, id), x);
         inBatch++; done++;
         if (inBatch >= 400) { await b.commit(); b = writeBatch(db); inBatch = 0; btn.textContent = t('importProgress', { done, total: count }); }
       }
@@ -2622,11 +2741,148 @@ async function runRestore(data, settings, count) {
     await fin.commit();
     S.restoring = false;
     toast(t('restoreDone'));
-    location.hash = '#/home';
-    route();
+    openSociety(sid);
   } catch (e) {
     S.restoring = false;
-    btn.disabled = false;
-    toast(t('restoreFailed', { reason: friendlyError(e) }));
+    pickSociety();
+    toast(String(e.code || '').includes('permission-denied') && !S.mine?.some(x => x.sid === sid) ? t('startRefused') : t('restoreFailed', { reason: friendlyError(e) }));
   }
+}
+
+// =====================================================================
+// Inviting, leaving, deleting a society, deleting a sign-in
+// =====================================================================
+const inviteLink = () => location.origin + location.pathname + '?join=' + S.sid;
+function inviteScreen() {
+  if (!isAdmin()) return go('home');
+  const text = t('inviteText', { name: S.settings.name, link: inviteLink(), code: showCode(S.sid) });
+  view(`<section class="card"><h1>${t('navInvite')}</h1><p>${t('inviteIntro')}</p>
+    ${field(t('inviteLinkLabel'), `<input readonly value="${esc(inviteLink())}">`)}
+    ${field(t('joinCode'), `<input readonly value="${esc(showCode(S.sid))}">`)}
+    <div class="btnrow"><button class="btn primary" id="i-share">${t('share')}</button><button class="btn" id="i-copy">${t('copy')}</button></div>
+    <p class="muted">${t('inviteNote')}</p></section>`);
+  $('#i-share').onclick = () => shareText(text);
+  $('#i-copy').onclick = () => copyText(text);
+}
+
+function leaveScreen() {
+  if (isAdmin()) return go('home');
+  view(`<section class="card"><h1>${t('navLeave')}</h1><p>${t('leaveIntro', { name: esc(S.settings.name) })}</p>
+    <button class="btn primary big block" id="lv-go">${t('leaveGo')}</button><a class="btn block" href="#/more">${t('cancel')}</a></section>`);
+  $('#lv-go').onclick = async () => {
+    if (!navigator.onLine) return toast(t('needsNet'));
+    $('#lv-go').disabled = true;
+    try { await leaveNow(); } catch (e) { toast(t('notSaved', { reason: friendlyError(e) })); if ($('#lv-go')) $('#lv-go').disabled = false; return; }
+    history.replaceState(null, '', location.pathname);
+    pickSociety(); toast(t('leaveDone'));
+  };
+}
+function leaveNow() {
+  const b = writeBatch(db), logId = addLog(b, 'left', S.access.name || S.email);
+  b.update(D('access', S.email), { active: false, logId, updatedAt: serverTimestamp() });
+  b.delete(placeOf(S.email, S.sid));
+  localStorage.removeItem(lastKey());
+  return b.commit();
+}
+
+function deleteSocietyScreen() {
+  if (!isAdmin()) return go('home');
+  const name = S.settings.name;
+  view(`<section class="card"><h1>${t('navDeleteSociety')}</h1><p class="warn">${t('deleteSocietyIntro', { name: esc(name) })}</p>
+    <p>${t('deleteSocietyBackup')} <a href="#/backup">${t('navBackup')}</a></p>
+    ${field(t('typeNameToDelete', { name: esc(name) }), '<input id="ds-name" autocomplete="off">')}
+    <button class="btn big block" id="ds-go">${t('deleteSocietyGo')}</button><a class="btn primary block" href="#/more">${t('cancel')}</a></section>`);
+  $('#ds-go').onclick = () => {
+    if ($('#ds-name').value.trim() !== name.trim()) return toast(t('errTypeName'));
+    if (!navigator.onLine) return toast(t('needsNet'));
+    if (confirm(t('confirmDeleteSociety', { name }))) removeSociety();
+  };
+}
+// A restore or a deletion that stopped half-way.
+function unfinished() {
+  S.nav++; $('#nav').hidden = true;
+  if (S.removing) return;
+  view(`<section class="card"><h1>${esc(S.settings.name)}</h1><p class="warn">${t(S.settings.deleting ? 'deletingNow' : 'restoreHalf')}</p>
+    ${isAdmin() ? `<button class="btn primary big block" id="un-go">${t('finishDeleting')}</button>` : ''}
+    <button class="btn block" id="mine">${t('otherSocieties')}</button></section>`);
+  $('#mine').onclick = pickSociety;
+  if ($('#un-go')) $('#un-go').onclick = () => { if (!navigator.onLine) return toast(t('needsNet')); if (confirm(t('confirmDeleteSociety', { name: S.settings.name }))) removeSociety(); };
+}
+async function removeSociety() {
+  const sid = S.sid, me = S.email, at = (...p) => doc(db, 'societies', sid, ...p), coll = c => collection(db, 'societies', sid, c);
+  S.removing = true; S.nav++; $('#nav').hidden = true;
+  view(`<section class="card"><h1>${t('navDeleteSociety')}</h1><p id="ds-prog">${t('deletingWait')}</p></section>`);
+  try {
+    // 1. Close the society to everyone else and mark it for deletion.
+    const people = (await getDocs(coll('access'))).docs;
+    if (!S.settings.deleting) {
+      const others = people.filter(x => x.id !== me);
+      let b = writeBatch(db), n = 0;
+      const logId = () => { const r = doc(coll('log')); b.set(r, { action: 'societyDeleting', detail: '', by: me, at: serverTimestamp() }); return r.id; };
+      let id = logId();
+      b.update(at('society', 'settings'), { adminEmails: [me], deleting: true, version: (S.settings.version || 1) + 1, logId: id, updatedAt: serverTimestamp() });
+      for (const x of others.sort((a, c) => (c.data().role === 'admin') - (a.data().role === 'admin'))) {
+        const d = x.data();
+        b.set(x.ref, { email: x.id, name: d.name, role: d.role, memberId: d.memberId ?? null, active: false, logId: id, updatedAt: serverTimestamp() });
+        if (++n >= 300) { await b.commit(); b = writeBatch(db); n = 0; id = logId(); }
+      }
+      await b.commit();
+    }
+    // 2. Delete the records, then other people's list entries.
+    let done = 0;
+    const sweep = async (name, keep) => {
+      for (;;) {
+        const s = await getDocs(query(coll(name), limit(300)));
+        const docs = s.docs.filter(x => !keep.includes(x.id));
+        if (!docs.length) return;
+        const b = writeBatch(db);
+        docs.forEach(x => b.delete(x.ref));
+        await b.commit(); done += docs.length;
+        const el = $('#ds-prog'); if (el) el.textContent = t('deletingCount', { n: done });
+      }
+    };
+    for (const c of ['entries', 'loans', 'loanLocks', 'memberContacts', 'members', 'checks', 'years', 'conflicts', 'requests', 'log', 'summary']) await sweep(c, []);
+    // Small groups: the rules look up each person separately.
+    const others = people.filter(x => x.id !== me);
+    for (let i = 0; i < others.length; i += 8) {
+      const b = writeBatch(db);
+      others.slice(i, i + 8).forEach(x => { b.delete(placeOf(x.id, sid)); b.delete(x.ref); });
+      await b.commit();
+    }
+    // 3. Last of all: notes, settings, this Admin's access and the society itself, together.
+    const b = writeBatch(db);
+    b.delete(at('society', 'notes')); b.delete(at('society', 'settings')); b.delete(at('access', me));
+    b.delete(placeOf(me, sid)); b.delete(doc(db, 'societies', sid));
+    localStorage.removeItem(lastKey());
+    if (S.accessSub) S.accessSub(); S.accessSub = null; stopSettings();
+    await b.commit();
+    S.removing = false;
+    history.replaceState(null, '', location.pathname);
+    pickSociety(); toast(t('societyDeleted'));
+  } catch (e) {
+    S.removing = false;
+    pickSociety(); toast(t('deleteStopped', { reason: friendlyError(e) }));
+  }
+}
+
+// Deletes the Google sign-in entry in ThriftBox. Records a society keeps about a member stay with that society.
+async function deleteMe() {
+  if (!navigator.onLine) return toast(t('needsNet'));
+  if (!confirm(t('confirmDeleteMe'))) return;
+  try {
+    for (const x of S.mine || []) {
+      const a = await getDoc(doc(db, 'societies', x.sid, 'access', S.email));
+      if (a.exists() && a.data().active && a.data().role === 'admin') return toast(t('deleteMeAdmin', { name: x.name }));
+    }
+    await reauthenticateWithPopup(auth.currentUser, new GoogleAuthProvider());
+    for (const x of S.mine || []) {
+      const a = await getDoc(doc(db, 'societies', x.sid, 'access', S.email));
+      if (a.exists() && a.data().active) { S.sid = x.sid; S.access = a.data(); await leaveNow(); S.sid = null; S.access = null; }
+    }
+    if (S.mineSub) S.mineSub(); S.mineSub = null;
+    await deleteDoc(doc(db, 'people', S.email));
+    await deleteUser(auth.currentUser);
+    try { await terminate(db); await clearIndexedDbPersistence(db); } catch (e) { /* ignore */ }
+    location.reload();
+  } catch (e) { S.sid = null; toast(t('notSaved', { reason: friendlyError(e) })); }
 }

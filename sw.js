@@ -1,6 +1,6 @@
 // ThriftBox service worker: keeps the app itself on the phone so it opens without internet.
 // When you upload a new version, change the number below so phones pick up the new files.
-const VERSION = 'thriftbox-v5.1.0';
+const VERSION = 'thriftbox-v6.0.0';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/format.js', './js/lang-en-GB.js', './js/countries.js', './js/firebase-config.js',
@@ -35,7 +35,7 @@ self.addEventListener('fetch', e => {
   // Only handle this app's own files. Database traffic is left to Firebase.
   if (url.origin !== self.location.origin) return;
 
-  // The information pages (get.html, privacy.html, delete-data.html) come from the internet, not the app.
+  // The information pages (get, privacy, terms and delete-data) come from the internet, not the app.
   const root = new URL('./', self.location).pathname;
   if (req.mode === 'navigate' && url.pathname !== root && url.pathname !== root + 'index.html') return;
 
