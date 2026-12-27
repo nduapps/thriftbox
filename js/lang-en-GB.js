@@ -17,6 +17,10 @@ export const L = {
   // Sign-in
   signInIntro: 'Keep your society\'s records safe, on your phone, even without internet.',
   signInGoogle: 'Sign in with Google',
+  signInPrivate: 'This ThriftBox belongs to one society. Only people its Admin has let in can see its records.',
+  aboutLink: 'About ThriftBox',
+  privacyLink: 'Privacy',
+  deleteLink: 'Delete my data',
   signInNeedsNet: 'You need internet the first time you sign in.',
   signInFailed: 'Sign-in did not work ({reason}). Please try again.',
   signOut: 'Sign out',

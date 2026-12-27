@@ -11,7 +11,7 @@ import { L } from './lang-en-GB.js';
 import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '5.0.0 (Phase 5)';
+const APP_VERSION = '5.1.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -43,6 +43,8 @@ function friendlyError(e) {
   if (c.includes('failed-precondition')) return t('errNotOnPhone');
   return (e && e.message) || String(e);
 }
+// True once the person has moved to another screen, so a slow screen never covers a newer one.
+const leftScreen = n => n !== S.nav;
 const errBox = e => `<p class="pad warn">${esc(friendlyError(e))}</p>`;
 
 document.documentElement.lang = L._locale;
@@ -50,7 +52,7 @@ document.title = t('appName');
 $('#title').textContent = t('appName');
 
 // ---------- state ----------
-const S = { user: null, email: '', settings: null, access: null, index: null, money: null, loanIndex: null, subs: [], accessSub: null, indexSub: null, moneySub: null, loanSub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home' };
+const S = { user: null, email: '', settings: null, access: null, index: null, money: null, loanIndex: null, settingsSub: null, accessSub: null, gate: null, indexSub: null, moneySub: null, loanSub: null, syncing: false, pendingReq: null, lastReceipt: null, route: 'home', nav: 0 };
 const role = () => S.access?.role;
 const isAdmin = () => role() === 'admin';
 const isStaff = () => ['admin', 'chairman', 'treasurer'].includes(role());
@@ -112,10 +114,9 @@ if ('serviceWorker' in navigator) {
 }
 
 function stopAll() {
-  S.subs.forEach(u => u()); S.subs = [];
   if (S.accessSub) S.accessSub(); S.accessSub = null;
-  stopIndex();
-  S.settings = S.access = null;
+  stopIndex(); stopSettings();
+  S.access = null;
 }
 function onUser(user) {
   stopAll();
@@ -123,40 +124,67 @@ function onUser(user) {
   if (!user) return showSignIn();
   S.email = (user.email || '').toLowerCase();
   markSyncing();
-  watchSettings();
+  watchAccess();
 }
 
-function watchSettings() {
-  view(loadingHtml());
-  S.subs.push(onSnapshot(doc(db, 'society', 'settings'), { includeMetadataChanges: true }, snap => {
-    if (!snap.exists()) {
-      S.settings = null;
-      if (!snap.metadata.fromCache) showSetup();
-      else if (!navigator.onLine) showNeedNet();
-      return;
-    }
-    S.settings = snap.data();
-    F.configure(S.settings, L._locale);
-    $('#title').textContent = S.settings.name || t('appName');
-    if (!S.accessSub) watchAccess();
-    else if (S.access && ['home', 'more'].includes(S.route)) route();
-  }, showError));
-}
-
+// The access entry is read first. The settings are opened only for people the Admin has let in,
+// so a stranger who signs in learns nothing about the society.
 function watchAccess() {
+  view(loadingHtml());
+  S.gate = null;
   S.accessSub = onSnapshot(doc(db, 'access', S.email), { includeMetadataChanges: true }, snap => {
     const d = snap.exists() ? snap.data() : null;
     if (!d || !d.active) {
       if (!d && snap.metadata.fromCache) { if (!navigator.onLine) showNeedNet(); return; }
-      S.access = null; stopIndex();
-      return showWaiting();
+      S.access = null; stopIndex(); stopSettings();
+      return noAccessYet(d ? 'removed' : 'none');
     }
-    const first = !S.access, roleChanged = S.access && (S.access.role !== d.role || S.access.memberId !== d.memberId);
+    S.gate = null;
+    const roleChanged = S.access && (S.access.role !== d.role || S.access.memberId !== d.memberId);
     S.access = d;
+    if (!S.settingsSub) return watchSettings();
+    if (!S.settings) return;
     if (canReadAll()) { watchIndex(); watchMoney(); watchLoans(); } else stopIndex();
-    if (first || roleChanged) route();
-    if (first) journalCheck();
+    if (roleChanged) route();
   }, showError);
+}
+
+// Signed in, but not on the access list: either nothing is set up yet, or this person must ask.
+async function noAccessYet(gate) {
+  if (S.gate === gate || S.restoring) return;
+  S.gate = gate;
+  let empty = false;
+  try { empty = !(await getDoc(doc(db, 'society', 'settings'))).exists(); } catch (e) { /* refused: the society exists */ }
+  if (S.gate !== gate || S.access || !S.user) return;
+  if (empty && gate === 'none') showSetup(); else showWaiting();
+}
+
+function watchSettings() {
+  S.settingsSub = onSnapshot(doc(db, 'society', 'settings'), { includeMetadataChanges: true }, snap => {
+    if (!snap.exists()) {
+      if (snap.metadata.fromCache && !navigator.onLine) showNeedNet();
+      return;
+    }
+    const first = !S.settings;
+    S.settings = snap.data();
+    F.configure(S.settings, L._locale);
+    $('#title').textContent = S.settings.name || t('appName');
+    if (!S.access) return;
+    if (first) {
+      if (canReadAll()) { watchIndex(); watchMoney(); watchLoans(); }
+      route();
+      journalCheck();
+    } else if (['home', 'more'].includes(S.route)) route();
+  }, e => {
+    stopSettings();
+    // Access has just been removed: the access entry changes the screen.
+    if (!(e && String(e.code).includes('permission-denied'))) showError(e);
+  });
+}
+function stopSettings() {
+  if (S.settingsSub) S.settingsSub();
+  S.settingsSub = null; S.settings = null;
+  $('#title').textContent = t('appName');
 }
 
 // The member index: one small document holding every member's name and status.
@@ -208,9 +236,10 @@ const ROUTES = {
   notes: notesScreen, yearend: yearEnd, backup: backupScreen, conflicts, notsaved: notSaved, year: yearView
 };
 function route() {
-  if (!S.access || S.restoring) return;
+  if (!S.access || !S.settings || S.restoring) return;
   const [r, ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   const arg = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
+  S.nav++;
   S.route = ROUTES[r] ? r : 'home';
   showNav(S.route);
   (ROUTES[r] || home)(arg);
@@ -253,7 +282,9 @@ function showSignIn() {
   $('#title').textContent = t('appName');
   view(`<section class="card center"><h1>${t('appName')}</h1><p>${t('signInIntro')}</p>
     <button class="btn primary block big" id="go">${t('signInGoogle')}</button>
-    ${navigator.onLine ? '' : `<p class="warn">${t('signInNeedsNet')}</p>`}</section>`);
+    ${navigator.onLine ? '' : `<p class="warn">${t('signInNeedsNet')}</p>`}
+    <p class="muted small">${t('signInPrivate')}</p>
+    <p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a></p></section>`);
   $('#go').onclick = async () => {
     const p = new GoogleAuthProvider();
     p.setCustomParameters({ prompt: 'select_account' });
@@ -274,6 +305,7 @@ function showError(e) {
   wireSignOut();
 }
 async function showWaiting() {
+  S.nav++;
   $('#nav').hidden = true;
   view(`<section class="card"><h1>${t('waitTitle')}</h1><p>${t('waitText', { email: '<strong>' + esc(S.email) + '</strong>' })}</p>
     <div id="reqbox"></div>${signOutBtn()}</section>`);
@@ -426,7 +458,7 @@ function readSettings() {
   return { d, errs };
 }
 
-function showSetup() { $('#nav').hidden = true; S.route = 'setup'; settingsForm(true); }
+function showSetup() { S.nav++; $('#nav').hidden = true; S.route = 'setup'; settingsForm(true); }
 
 async function createSociety() {
   const { d, errs } = readSettings();
@@ -450,7 +482,10 @@ async function createSociety() {
     location.hash = '#/home';
   } catch (e) {
     btn.disabled = false;
-    toast(e.message === 'taken' ? t('alreadySetUp') : t('notSaved', { reason: friendlyError(e) }));
+    // Refused here means another person finished setting up first.
+    const taken = e.message === 'taken' || String(e.code || '').includes('permission-denied');
+    toast(taken ? t('alreadySetUp') : t('notSaved', { reason: friendlyError(e) }));
+    if (taken) showWaiting();
   }
 }
 
@@ -517,16 +552,19 @@ function memberList() {
 }
 
 async function memberView(id) {
+  const n0 = S.nav;
   if (!id) return go('members');
   const own = S.access.memberId === id;
   if (!(canReadAll() || own)) return go('home');
   view(loadingHtml());
   let m, c = null;
-  try { m = await getDoc(doc(db, 'members', id)); } catch (e) { return view(errBox(e)); }
+  try { m = await getDoc(doc(db, 'members', id)); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   if (!m.exists()) return view(`<p class="pad">${t('memberNotFound')}</p>`);
   if (isStaff() || own) {
     try { const cs = await getDoc(doc(db, 'memberContacts', id)); if (cs.exists()) c = cs.data(); } catch (e) { /* not on phone */ }
   }
+  if (leftScreen(n0)) return;
   const d = m.data();
   const rows = [[t('memberId'), F.memberNo(id)], [t('status'), t(d.status)], [t('joinDate'), F.fmtYMD(d.joinDate)],
     [t('regularAmount'), d.regularAmount == null ? t('usesDefault', { amount: F.money(S.settings.contributionAmount) }) : F.money(d.regularAmount)]];
@@ -543,6 +581,7 @@ async function memberView(id) {
 }
 
 async function memberForm(id) {
+  const n0 = S.nav;
   if (!canRecord()) return go('home');
   let d = { name: '', status: 'active', joinDate: F.today(), regularAmount: null, version: 0 };
   let c = { email: '', phone: '', nokName: '', nokPhone: '' };
@@ -554,8 +593,9 @@ async function memberForm(id) {
       d = m.data();
       const cs = await getDoc(doc(db, 'memberContacts', id));
       if (cs.exists()) c = { ...c, ...cs.data() };
-    } catch (e) { return view(errBox(e)); }
+    } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   }
+  if (leftScreen(n0)) return;
   const dec = S.settings.decimals, defAmt = F.money(S.settings.contributionAmount);
   view(`<section class="card"><h1>${id ? t('editMember') : t('addMember')}</h1>
     ${!id && !navigator.onLine ? `<p class="warn">${t('addNeedsNet')}</p>` : ''}<div id="errs"></div>
@@ -650,7 +690,8 @@ function more() {
   if (canSeeLog()) items.push(['log', 'navLog']);
   view(`<section class="card"><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p></section>
     ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}${r === 'notsaved' ? ' (' + failedN + ')' : ''}</span></a></li>`).join('')}</ul>` : ''}
-    <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>${signOutBtn()}</section>`);
+    <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>
+      <p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a> · <a href="delete-data.html">${t('deleteLink')}</a></p>${signOutBtn()}</section>`);
   wireSignOut();
 }
 
@@ -679,13 +720,15 @@ async function loadUsers() {
 }
 
 async function userEdit(emailArg) {
+  const n0 = S.nav;
   if (!isAdmin()) return go('home');
   let d = { email: '', name: '', role: 'viewer', memberId: null, active: true }, existing = false;
   if (emailArg) {
     view(loadingHtml());
     try { const s = await getDoc(doc(db, 'access', emailArg)); if (s.exists()) { d = { ...d, ...s.data(), email: emailArg }; existing = true; } }
-    catch (e) { return view(errBox(e)); }
+    catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   } else if (S.pendingReq) { d.email = S.pendingReq.email; d.name = S.pendingReq.name; }
+  if (leftScreen(n0)) return;
   const roles = ['admin', 'chairman', 'treasurer', 'viewer', 'member'];
   const memberOpts = opt('', t('notLinked'), d.memberId || '') + indexRows().map(r => opt(r.id, `${r.name} (${F.memberNo(r.id)})`, d.memberId || '')).join('');
   view(`<section class="card"><h1>${existing ? esc(d.name) : t('giveSomeoneAccess')}</h1><div id="errs"></div>
@@ -739,11 +782,13 @@ async function saveAccess(existing, old) {
 }
 
 async function requests() {
+  const n0 = S.nav;
   if (!isAdmin()) return go('home');
   view(loadingHtml());
   let snap;
   try { snap = await getDocs(query(collection(db, 'requests'), where('handled', '==', false), limit(50))); }
-  catch (e) { return view(errBox(e)); }
+  catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   const rows = snap.docs.map(x => x.data({ serverTimestamps: 'estimate' }));
   if (!rows.length) return view(`<p class="muted pad">${t('noRequests')}</p>`);
   view(`<ul class="list">${rows.map((r, i) => `<li class="item"><div><strong>${esc(r.name)}</strong><br>
@@ -1034,11 +1079,13 @@ async function copyText(text) {
   toast(t('copied'));
 }
 async function receiptView(no) {
+  const n0 = S.nav;
   if (!no) return go('savings');
   view(loadingHtml());
   let e = null;
   try { const s = await getDoc(doc(db, 'entries', no)); if (s.exists()) e = s.data({ serverTimestamps: 'estimate' }); } catch (err) { /* offline */ }
   if (!e && S.lastReceipt && S.lastReceipt.receiptNo === no) e = S.lastReceipt;
+  if (leftScreen(n0)) return;
   if (!e) return view(`<p class="pad">${t('receiptNotFound')}</p>`);
   const own = S.access.memberId && e.memberId === S.access.memberId;
   if (!canReadAll() && !own) return go('home');
@@ -1050,6 +1097,7 @@ async function receiptView(no) {
       if (ph) wa = 'https://wa.me/' + ph.replace(/\D/g, '') + '?text=' + encodeURIComponent(receiptText(e));
     } catch (err) { /* offline */ }
   }
+  if (leftScreen(n0)) return;
   const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && !['reversal', 'writeoff', 'dividend'].includes(e.type) && e.year === S.settings.currentYear;
   view(`<section class="card"><h1>${t('receipt')}</h1><pre class="rtext">${esc(receiptText(e))}</pre>
     <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button><button class="btn" id="copy">${t('copy')}</button></div>
@@ -1083,11 +1131,13 @@ async function receiptView(no) {
 
 // ---------- approvals (Chairman or Admin) ----------
 async function approvals() {
+  const n0 = S.nav;
   if (!canReadAll()) return go('home');
   view(loadingHtml());
   let s;
   try { s = await getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))); }
-  catch (e) { return view(errBox(e)); }
+  catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   const rows = s.docs.map(d => d.data({ serverTimestamps: 'estimate' })).sort((a, b) => a.date.localeCompare(b.date));
   const apps = loanRows().filter(r => r.status === 'applied');
   const appsHtml = apps.length ? `<h2>${t('loanApplications')}</h2><ul class="list">${apps.map(loanRow).join('')}</ul><h2>${t('pendingEntries')}</h2>` : '';
@@ -1459,6 +1509,7 @@ async function loadMemberLoans(mid, el) {
 
 // ---------- apply for a loan ----------
 async function applyForm(arg) {
+  const n0 = S.nav;
   const isMember = role() === 'member';
   const mid = isMember ? S.access.memberId : arg;
   if (!isMember && !canRecord()) return go('home');
@@ -1481,7 +1532,8 @@ async function applyForm(arg) {
       openLoan = loanRows().find(r => r.memberId === mid && OPEN.includes(r.status)) || null;
       savingsBal = (S.money && S.money.b && S.money.b[mid] && S.money.b[mid].s) || 0;
     }
-  } catch (e) { return view(errBox(e)); }
+  } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   const rows = Object.entries(idx).map(([id, v]) => parseIdx(id, v)).sort((a, b) => a.name.localeCompare(b.name));
   const me = rows.find(r => r.id === mid);
   if (!me) return view(`<p class="pad">${t('memberNotFound')}</p>`);
@@ -1546,10 +1598,12 @@ async function applyForm(arg) {
 
 // ---------- one loan ----------
 async function loanView(id) {
+  const n0 = S.nav;
   if (!id) return go('loans');
   view(loadingHtml());
   let L = null;
   try { const s = await getDoc(doc(db, 'loans', id)); if (s.exists()) L = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  if (leftScreen(n0)) return;
   if (!L) return view(`<p class="pad">${t('loanNotFound')}</p>`);
   const own = S.access.memberId === L.memberId;
   if (!canReadAll() && !own) return go('home');
@@ -2051,6 +2105,7 @@ function reminders() {
       + (owing.length > 30 ? `<li><a href="#/owing"><span>${t('seeAll')}</span></a></li>` : '') : `<li class="empty">${t('nobodyOwes')}</li>`}</ul>`);
 }
 async function myReminders() {
+  const n0 = S.nav;
   const mid = S.access.memberId, st = S.settings, today = F.today();
   if (!mid) return view(`<section class="card"><p>${t('notLinkedYet')}</p></section>`);
   view(loadingHtml());
@@ -2059,7 +2114,8 @@ async function myReminders() {
     [idx, es, ls] = await Promise.all([getDoc(doc(db, 'summary', 'memberIndex')),
       getDocs(query(collection(db, 'entries'), where('memberId', '==', mid), limit(1000))),
       getDocs(query(collection(db, 'loans'), where('memberId', '==', mid), limit(50)))]);
-  } catch (e) { return view(errBox(e)); }
+  } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   const me = parseIdx(mid, (idx.exists() && idx.data().m && idx.data().m[mid]) || '');
   let paid = 0;
   es.docs.map(d => d.data()).filter(e => e.status === 'approved').forEach(e => {
@@ -2150,10 +2206,11 @@ function fieldValue(k, v) {
   return String(v);
 }
 async function conflicts() {
+  const n0 = S.nav;
   if (!isAdmin()) return go('home');
   view(loadingHtml());
   let s;
-  try { s = await getDocs(query(collection(db, 'conflicts'), where('resolved', '==', false), limit(30))); } catch (e) { return view(errBox(e)); }
+  try { s = await getDocs(query(collection(db, 'conflicts'), where('resolved', '==', false), limit(30))); } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
   const list = s.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
   if (!list.length) return view(`<h1>${t('navConflicts')}</h1><p class="muted">${t('conflictsIntro')}</p><p class="ok">${t('noConflicts')}</p>`);
   const cur = {};
@@ -2163,6 +2220,7 @@ async function conflicts() {
       try { const d = await getDoc(doc(db, 'memberContacts', c.path.split('/')[1])); cur[c.id].__contact = d.exists() ? d.data() : {}; } catch (e) { /* offline */ }
     }
   }
+  if (leftScreen(n0)) return;
   view(`<h1>${t('navConflicts')}</h1><p class="muted">${t('conflictsIntro')}</p>
     ${list.map((c, i) => {
       const now = cur[c.id] || {}, rows = [];
@@ -2204,9 +2262,11 @@ async function conflicts() {
 
 // ---------- notes page ----------
 async function notesScreen() {
+  const n0 = S.nav;
   view(loadingHtml());
   let n = null;
   try { const s = await getDoc(doc(db, 'society', 'notes')); if (s.exists()) n = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline, nothing cached */ }
+  if (leftScreen(n0)) return;
   const text = (n && n.text) || '';
   const meta = n && n.updatedByName ? `<p class="muted small">${t('notesUpdated', { name: esc(n.updatedByName), date: n.updatedAt ? F.fmtDateTime(n.updatedAt.toDate()) : t('justNow') })}</p>` : '';
   if (!isStaff()) return view(`<section class="card"><h1>${t('navNotes')}</h1>${meta}${text ? `<div class="notes">${esc(text)}</div>` : `<p class="muted">${t('notesEmpty')}</p>`}</section>`);
@@ -2244,6 +2304,7 @@ function summarise(list) {
   return r;
 }
 async function yearEnd() {
+  const n0 = S.nav;
   if (!isAdmin()) return go('home');
   if (!S.money || !S.loanIndex || !S.index) return view(loadingHtml());
   const st = S.settings, Y = st.currentYear, [from, to] = yearRange(Y), label = yearLabel(Y), nextLabel = yearLabel(Y + 1);
@@ -2254,7 +2315,8 @@ async function yearEnd() {
       getDocs(query(collection(db, 'entries'), where('status', '==', 'pending'), limit(50))),
       getDocs(query(collection(db, 'entries'), where('year', '==', Y), limit(10000))),
       getDocs(collection(db, 'years'))]);
-  } catch (e) { return view(errBox(e)); }
+  } catch (e) { return leftScreen(n0) ? undefined : view(errBox(e)); }
+  if (leftScreen(n0)) return;
   const sum = summarise(ys.docs.map(d => d.data()));
   const apps = loanRows().filter(r => ['applied', 'approved'].includes(r.status)).length;
   const loansBusy = ((S.money.t || {}).loansOut || 0) > 0 || apps > 0;
@@ -2382,10 +2444,12 @@ async function closeYear(Y, from, to, sum) {
 }
 
 async function yearView(y) {
+  const n0 = S.nav;
   if (!canReadAll()) return go('home');
   view(loadingHtml());
   let d = null;
   try { const s = await getDoc(doc(db, 'years', String(y))); if (s.exists()) d = s.data({ serverTimestamps: 'estimate' }); } catch (e) { /* offline */ }
+  if (leftScreen(n0)) return;
   if (!d) return view(`<p class="pad">${t('yearNotFound')}</p>`);
   const cfg = { currencySymbol: d.currencySymbol, decimals: d.decimals };
   const mm = v => F.money(v || 0, cfg), tt = d.totals || {};
@@ -2411,6 +2475,7 @@ async function yearView(y) {
 }
 
 // ---------- backup and restore (encrypted with a passphrase, AES-GCM) ----------
+const FIXED_DOCS = { society: ['settings', 'notes'], summary: ['counters', 'memberIndex', 'money', 'loanIndex'] };
 const BACKUP_COLLS = ['society', 'access', 'members', 'memberContacts', 'summary', 'entries', 'loans', 'loanLocks', 'checks', 'years', 'conflicts', 'requests', 'log'];
 function toPlain(v) {
   if (v instanceof Timestamp) return { __ts: v.toMillis() };
@@ -2477,9 +2542,11 @@ function backupScreen() {
       let n = 0;
       for (const c of BACKUP_COLLS) {
         btn.textContent = t('backupReading', { what: c });
-        const s = await getDocs(collection(db, c));
-        data.collections[c] = s.docs.map(d => [d.id, toPlain(d.data())]);
-        n += s.size;
+        // These two hold a few fixed records, which the rules let us open only by name.
+        const docs = FIXED_DOCS[c] ? (await Promise.all(FIXED_DOCS[c].map(id => getDoc(doc(db, c, id))))).filter(d => d.exists())
+          : (await getDocs(collection(db, c))).docs;
+        data.collections[c] = docs.map(d => [d.id, toPlain(d.data())]);
+        n += docs.length;
       }
       btn.textContent = t('backupLocking');
       const bytes = await encryptBackup(data, p1);

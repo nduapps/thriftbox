@@ -1,6 +1,7 @@
 rules_version = '2';
 
-// ThriftBox security rules — Phase 5 (adds year-end, closed years, dividends, notes, conflicts, restore).
+// ThriftBox security rules, version 5.1 (settings hidden from people without access).
+// Phase 5 added year-end, closed years, dividends, notes, conflicts and restore.
 // These rules are what really protect the data: the app screens only hide buttons.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -69,7 +70,9 @@ service cloud.firestore {
     }
 
     match /society/settings {
-      allow read: if signedIn();
+      // Anyone signed in may find out that nothing is set up yet (resource is null).
+      // Once a society exists, only people with access can read its settings.
+      allow get: if signedIn() && (resource == null || hasAccess());
       allow create: if signedIn()
         && request.resource.data.firstAdminEmail == myEmail()
         && request.resource.data.adminEmails == [myEmail()]

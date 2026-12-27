@@ -1,6 +1,6 @@
 // ThriftBox service worker: keeps the app itself on the phone so it opens without internet.
 // When you upload a new version, change the number below so phones pick up the new files.
-const VERSION = 'thriftbox-v5.0.0';
+const VERSION = 'thriftbox-v5.1.0';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/format.js', './js/lang-en-GB.js', './js/countries.js', './js/firebase-config.js',
@@ -9,7 +9,7 @@ const SHELL = [
 const FIREBASE = 'https://www.gstatic.com/firebasejs/';
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -34,6 +34,10 @@ self.addEventListener('fetch', e => {
 
   // Only handle this app's own files. Database traffic is left to Firebase.
   if (url.origin !== self.location.origin) return;
+
+  // The information pages (get.html, privacy.html, delete-data.html) come from the internet, not the app.
+  const root = new URL('./', self.location).pathname;
+  if (req.mode === 'navigate' && url.pathname !== root && url.pathname !== root + 'index.html') return;
 
   if (req.mode === 'navigate') {
     e.respondWith(caches.match('./index.html').then(hit => hit || fetch(req)));
