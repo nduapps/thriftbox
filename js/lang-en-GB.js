@@ -1,6 +1,6 @@
 // ThriftBox screen text (British English).
-// To translate the app, copy this file, change the words on the right-hand side,
-// and point app.js at the new file. Do not change the names on the left.
+// The other languages are in js/lang/, one file each, with the same names on the left.
+// Do not change the names on the left.
 // Words in {curly brackets} are filled in by the app.
 
 export const L = {
@@ -13,6 +13,9 @@ export const L = {
   appName: 'ThriftBox',
   loading: 'Loading…',
   notConfigured: 'Setup is not finished. The Firebase settings have not been added to the file js/firebase-config.js yet. Follow Part B of the setup guide.',
+
+  language: 'Language',
+  langPhone: 'Same as phone',
 
   // Sign-in
   signInIntro: 'Keep your society\'s records safe, on your phone, even without internet.',
@@ -39,7 +42,7 @@ export const L = {
 
   // Setup and settings
   setupTitle: 'Start a new society',
-  setupIntro: 'You will be the Admin of this society. Choose your country first: the other boxes fill in on their own, and you can change them.',
+  setupIntro: 'You will be the Admin of this society. The country, currency and time zone come from this phone. Check them, and change them if they are wrong.',
   settingsTitle: 'Society settings',
   secSociety: 'Society',
   secMoney: 'Money and region',

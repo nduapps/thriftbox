@@ -7,11 +7,11 @@ import {
   terminate, clearIndexedDbPersistence, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
-import { L } from './lang-en-GB.js';
-import { COUNTRIES, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
+import { L, LANGS, chosenLang, chooseLang } from './i18n.js';
+import { COUNTRIES, phoneCountry, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '6.0.0';
+const APP_VERSION = '6.1.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -48,7 +48,7 @@ function friendlyError(e) {
 const leftScreen = n => n !== S.nav;
 const errBox = e => `<p class="pad warn">${esc(friendlyError(e))}</p>`;
 
-document.documentElement.lang = L._locale;
+document.documentElement.lang = L._code;
 document.title = t('appName');
 $('#title').textContent = t('appName');
 
@@ -193,7 +193,7 @@ function pickSociety() {
     <section class="card"><h2>${t('startTitle')}</h2><p class="muted">${canStart ? t('startIntro') : t('startPaused')}</p>
     ${canStart ? `<button class="btn primary block big" id="st-go">${t('startGo')}</button><p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` : ''}</section>
     <section class="card"><p class="muted">${t('signedInAs', { email: esc(S.email) })}</p>
-    <p class="muted small">${t('recordsOnly')}</p>${linksHtml()}
+    <p class="muted small">${t('recordsOnly')}</p>${langHtml()}${linksHtml()}
     <button class="btn block" id="delme">${t('deleteMe')}</button>${signOutBtn()}</section>`);
   wireSignOut();
   $('#delme').onclick = deleteMe;
@@ -201,6 +201,9 @@ function pickSociety() {
   $('#j-go').onclick = () => { const c = readCode($('#j-code').value); if (!c) return toast(t('errCode')); openSociety(c); };
   if (canStart) { $('#st-go').onclick = showSetup; $('#restore-link').onclick = ev => { ev.preventDefault(); restoreScreen(); }; }
 }
+// Language choice: "Same as phone" follows the phone's own setting.
+const langHtml = () => field(t('language'), `<select id="lang">${opt('', t('langPhone'), chosenLang())}${LANGS.map(x => opt(x[0], x[1], chosenLang())).join('')}</select>`);
+document.addEventListener('change', e => { if (e.target.id === 'lang') chooseLang(e.target.value); });
 const linksHtml = () => `<p class="small"><a href="get.html">${t('aboutLink')}</a> · <a href="privacy.html">${t('privacyLink')}</a> · <a href="terms.html">${t('termsLink')}</a> · <a href="delete-data.html">${t('deleteLink')}</a></p>`;
 
 // The access entry is read first. The settings are opened only for people the Admin has let in.
@@ -286,10 +289,23 @@ const idxValue = (name, status, regular, joinDate) => [name, status, regular == 
 function indexRows() {
   return Object.entries(S.index || {}).map(([id, v]) => parseIdx(id, v)).sort((a, b) => a.name.localeCompare(b.name));
 }
+// Just after a new society's very first entry, the totals can be reported as missing although they were saved.
+// Keep the figures already on screen and ask the server directly, instead of showing zeros.
+function vanished(snap, known, name, use) {
+  if (snap.exists() || !known || !Object.values(known).some(v => v && Object.keys(v).length)) return false;
+  const sid = S.sid, ref = D('summary', name);
+  runTransaction(db, tx => tx.get(ref)).then(r => {
+    if (S.sid !== sid) return;
+    use(r.exists() ? r.data() : null);
+    if (['home', 'owing', 'loans', 'reminders'].includes(S.route)) route();
+  }).catch(() => {});
+  return true;
+}
 // Running totals: one small document with society totals (t) and each member's balances (b).
 function watchMoney() {
   if (S.moneySub) return;
   S.moneySub = onSnapshot(D('summary', 'money'), snap => {
+    if (vanished(snap, S.money, 'money', d => { S.money = d || { t: {}, b: {} }; })) return;
     const first = S.money == null;
     S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
     if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook', 'yearend'].includes(S.route))) route();
@@ -359,7 +375,7 @@ function showSignIn() {
     <button class="btn primary block big" id="go">${t('signInGoogle')}</button>
     ${navigator.onLine ? '' : `<p class="warn">${t('signInNeedsNet')}</p>`}
     <p class="muted small">${t('signInPrivate')}</p>
-    ${linksHtml()}</section>`);
+    ${langHtml()}${linksHtml()}</section>`);
   $('#go').onclick = async () => {
     const p = new GoogleAuthProvider();
     p.setCustomParameters({ prompt: 'select_account' });
@@ -414,13 +430,11 @@ async function showWaiting() {
 
 // ---------- setup and settings ----------
 function defaultSettings() {
-  // Start from the country this phone's clock is set to, when it is on the list.
-  let zone = '';
-  try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { /* old phone */ }
-  const c = COUNTRIES.find(x => x[2] === zone) || COUNTRIES[0];
+  // Start from the country this phone is in.
+  const here = phoneCountry(), c = COUNTRIES.find(x => x[0] === (here.code || 'NG'));
   return {
-    name: '', country: c[0], currency: c[1], currencySymbol: c[5], decimals: F.currencyInfo(c[1]).decimals,
-    timeZone: c[2], dateFormat: c[4], phoneCode: c[3], contributionAmount: 0, frequency: 'monthly', dueDay: 1,
+    name: '', country: c[0], currency: c[1], currencySymbol: c[5] || F.currencyInfo(c[1]).symbol, decimals: F.currencyInfo(c[1]).decimals,
+    timeZone: here.zone || c[2], dateFormat: c[4], phoneCode: c[3], contributionAmount: 0, frequency: 'monthly', dueDay: 1,
     interestBp: 0, ratePeriod: 'month', termUnit: 'months', loanMultiple: 2, expenseLimit: 0, shareCapital: false, yearStartMonth: 1
   };
 }
@@ -465,7 +479,7 @@ function settingsForm(isNew) {
     ${field(t('setDateFormat'), `<select id="s-dateFormat">${DATE_FORMATS.map(f => opt(f, f + '  (' + F.fmtYMD('2026-03-25', f) + ')', s.dateFormat)).join('')}</select>`)}
     ${field(t('setPhoneCode'), `<input id="s-phoneCode" inputmode="tel" maxlength="5" value="${esc(s.phoneCode)}">`)}
     <h2>${t('secSavings')}</h2>
-    ${field(t('setContribution'), `<input id="s-contributionAmount" inputmode="decimal" value="${F.toInput(s.contributionAmount, dec)}">`)}
+    ${field(t('setContribution'), `<input id="s-contributionAmount" inputmode="decimal" value="${F.inputMoney(s.contributionAmount, dec)}">`)}
     ${field(t('setFrequency'), `<select id="s-frequency">${opt('weekly', t('weekly'), s.frequency)}${opt('monthly', t('monthly'), s.frequency)}</select>`)}
     ${field(t('setDueDay'), `<select id="s-dueDay">${dueDayOptions(s.frequency, s.dueDay)}</select>`, t('dueDayHint'))}
     ${field(t('setDuesStart'), `<input id="s-duesStart" type="date" value="${esc(s.duesStart || duesStartDefault(s))}">`, t('duesStartHint'))}
@@ -474,9 +488,9 @@ function settingsForm(isNew) {
     ${field(t('setInterest'), `<input id="s-interestRate" inputmode="decimal" value="${F.percentInput(s.interestBp)}">`, t('interestHint'))}
     ${field(t('setRatePeriod'), `<select id="s-ratePeriod">${opt('month', t('perMonth'), s.ratePeriod)}${opt('year', t('perYear'), s.ratePeriod)}</select>`)}
     ${field(t('setTermUnit'), `<select id="s-termUnit">${opt('months', t('months'), s.termUnit)}${opt('weeks', t('weeks'), s.termUnit)}</select>`)}
-    ${field(t('setMultiple'), `<input id="s-loanMultiple" inputmode="decimal" value="${esc(s.loanMultiple)}">`, t('multipleHint'))}
+    ${field(t('setMultiple'), `<input id="s-loanMultiple" inputmode="decimal" value="${esc(F.showRate(s.loanMultiple))}">`, t('multipleHint'))}
     <h2>${t('secOther')}</h2>
-    ${field(t('setExpenseLimit'), `<input id="s-expenseLimit" inputmode="decimal" value="${F.toInput(s.expenseLimit, dec)}">`, t('expenseLimitHint'))}
+    ${field(t('setExpenseLimit'), `<input id="s-expenseLimit" inputmode="decimal" value="${F.inputMoney(s.expenseLimit, dec)}">`, t('expenseLimitHint'))}
     ${field(t('setYearStart'), `<select id="s-yearStartMonth">${Array.from({ length: 12 }, (_, i) => opt(i + 1, F.monthName(i + 1), s.yearStartMonth)).join('')}</select>`)}
     ${isNew ? '' : `<h2>${t('secCategories')}</h2><p class="muted">${t('categoriesIntro')}</p><ul id="catlist" class="list"></ul>
       <div class="toolbar"><input id="cat-new" maxlength="40" placeholder="${t('newCategory')}">
@@ -490,7 +504,7 @@ function settingsForm(isNew) {
   if (!locked) {
     $('#s-country').onchange = e => {
       const c = COUNTRIES.find(x => x[0] === e.target.value); if (!c) return;
-      $('#s-currency').value = c[1]; $('#s-currencySymbol').value = c[5];
+      $('#s-currency').value = c[1]; $('#s-currencySymbol').value = c[5] || F.currencyInfo(c[1]).symbol;
       $('#s-decimals').value = F.currencyInfo(c[1]).decimals;
       $('#s-timeZone').value = c[2]; $('#s-dateFormat').value = c[4]; $('#s-phoneCode').value = c[3];
     };
@@ -538,7 +552,7 @@ function readSettings() {
   d.interestBp = F.parsePercent(g('interestRate') || '0');
   if (Number.isNaN(d.interestBp)) errs.push(t('errRate'));
   d.ratePeriod = g('ratePeriod'); d.termUnit = g('termUnit');
-  d.loanMultiple = Number(g('loanMultiple'));
+  d.loanMultiple = F.parseRate(g('loanMultiple'));
   if (!(d.loanMultiple > 0 && d.loanMultiple <= 100)) errs.push(t('errMultiple'));
   d.expenseLimit = F.parseMoney(g('expenseLimit') || '0', d.decimals);
   if (Number.isNaN(d.expenseLimit)) errs.push(t('errAmount', { field: t('setExpenseLimit') }));
@@ -614,7 +628,7 @@ function home() {
     ['tileCash', m(tt && tt.cash), '#/savings', tt ? t('bankLine', { amount: F.money(tt.bank || 0) }) : ''],
     ['tileOverdue', S.loanIndex && S.money ? String(activeLoans().filter(r => r.st.overdue).length) : '…', '#/loans']];
   view(`<section class="tiles">${tiles.map(([k, v, href, sub]) => href
-    ? `<a class="tile" href="${href}"><span class="num${String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
+    ? `<a class="tile" href="${href}"><span class="num${String(v).length > 12 ? ' xs' : String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
     : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>
     <ul class="list mt"><li><a href="#/reminders"><span>${t('navReminders')}</span><small>${t('remindersSub')}</small></a></li>
       <li><a href="#/cashbook"><span>${t('navCashbook')}</span><small>${t('cashbookSub')}</small></a></li>
@@ -701,7 +715,7 @@ async function memberForm(id) {
     ${field(t('nokName'), `<input id="m-nokName" maxlength="100" value="${esc(c.nokName)}">`)}
     ${field(t('nokPhone'), `<input id="m-nokPhone" type="tel" value="${esc(c.nokPhone)}">`)}
     ${field(t('joinDate'), `<input id="m-joinDate" type="date" value="${esc(d.joinDate)}">`)}
-    ${field(t('regularAmount'), `<input id="m-regular" inputmode="decimal" placeholder="${F.toInput(S.settings.contributionAmount, dec)}" value="${d.regularAmount == null ? '' : F.toInput(d.regularAmount, dec)}">`, t('regularHint', { amount: esc(defAmt) }))}
+    ${field(t('regularAmount'), `<input id="m-regular" inputmode="decimal" placeholder="${F.inputMoney(S.settings.contributionAmount, dec)}" value="${d.regularAmount == null ? '' : F.inputMoney(d.regularAmount, dec)}">`, t('regularHint', { amount: esc(defAmt) }))}
     ${id ? field(t('status'), `<select id="m-status">${opt('active', t('active'), d.status)}${opt('inactive', t('inactive'), d.status)}</select>`) : ''}
     ${id ? '' : `<label class="chk"><input type="checkbox" id="m-consent"> ${t('consentLine')}</label>`}
     ${!id && isAdmin() ? `<label class="chk"><input type="checkbox" id="m-signin" checked> ${t('allowSignIn')}</label>` : ''}
@@ -799,7 +813,7 @@ function more() {
     <button class="btn block" id="switch">${t('switchSociety')}</button></section>
     ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}${r === 'notsaved' ? ' (' + failedN + ')' : ''}</span></a></li>`).join('')}</ul>` : ''}
     <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>
-      <p class="muted small">${t('recordsOnly')}</p>${linksHtml()}${signOutBtn()}</section>`);
+      <p class="muted small">${t('recordsOnly')}</p>${langHtml()}${linksHtml()}${signOutBtn()}</section>`);
   wireSignOut();
   $('#switch').onclick = () => { localStorage.removeItem(lastKey()); history.replaceState(null, '', location.pathname); pickSociety(); };
 }
@@ -1120,7 +1134,7 @@ function moneyForm(kind, id) {
     <p class="muted">${t('savingsBalance')}: ${F.money(bal.s || 0)}</p><div id="errs"></div>
     ${kind === 'contribution' && st.shareCapital ? field(t('putInto'), seg('cat', [['savings', t('catSavings')], ['shares', t('catShares')]], 'savings')) : ''}
     ${kind === 'payment' ? field(t('paymentType'), `<select id="e-cat">${PAY_CATS.map(c => opt(c, t('cat_' + c), '')).join('')}</select>`) : ''}
-    ${field(t('amountIn', { cur: esc(st.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${pre ? F.toInput(pre, dec) : ''}">`)}
+    ${field(t('amountIn', { cur: esc(st.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${pre ? F.inputMoney(pre, dec) : ''}">`)}
     ${field(kind === 'withdrawal' ? t('paidFrom') : t('paidInto'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], acct))}
     <div id="bankref"${acct === 'bank' ? '' : ' hidden'}>${field(t('bankRef'), `<input id="e-ref" maxlength="60" autocomplete="off">`)}</div>
     ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
@@ -1366,14 +1380,14 @@ function downloadTemplate() {
   const h = templateHeader(), rows = [h];
   const existing = indexRows();
   if (existing.length) existing.forEach(r => rows.push([F.memberNo(r.id), r.name, '', '', '', '', r.joinDate, '', ...(S.settings.shareCapital ? [''] : [])]));
-  else rows.push(['', 'Example Name (delete this row)', 'name@gmail.com', '08031234567', 'Next Of Kin', '08030000000', F.today(), '25000.00', ...(S.settings.shareCapital ? ['0'] : [])]);
+  else rows.push(['', 'Example Name (delete this row)', 'name@gmail.com', '08031234567', 'Next Of Kin', '08030000000', F.today(), F.inputMoney(25000 * 10 ** S.settings.decimals, S.settings.decimals), ...(S.settings.shareCapital ? ['0'] : [])]);
   const blob = new Blob(['\uFEFF' + F.toCSV(rows)], { type: 'text/csv' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'thriftbox-members-template.csv';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 function previewImport(text) {
-  const st = S.settings, rows = F.parseCSV(text), el = $('#preview');
+  const st = S.settings, rows = F.parseCSV(text), dec = F.csvMark(text) === ';' ? ',' : '.', el = $('#preview');
   if (rows.length < 2) { el.innerHTML = `<p class="warn">${t('csvEmpty')}</p>`; return; }
   const head = rows[0].map(h => h.trim().toLowerCase());
   const col = n => head.indexOf(n);
@@ -1384,8 +1398,8 @@ function previewImport(text) {
   const errs = [], warns = [], out = [];
   rows.slice(1).forEach((r, i) => {
     const line = i + 2, idRaw = get(r, 'member_id').toUpperCase();
-    const sav = F.parseMoney(get(r, 'opening_savings') || '0', st.decimals);
-    const shr = F.parseMoney(get(r, 'opening_shares') || '0', st.decimals);
+    const sav = F.parseMoney(get(r, 'opening_savings') || '0', st.decimals, dec);
+    const shr = F.parseMoney(get(r, 'opening_shares') || '0', st.decimals, dec);
     if (Number.isNaN(sav) || Number.isNaN(shr)) { errs.push(t('csvRowAmount', { line })); return; }
     if (idRaw) {
       const id = 'M' + parseInt(idRaw.replace(/\D/g, ''), 10);
@@ -1534,6 +1548,7 @@ function setLoanIdx(w, loanId, status, extra = {}) {
 function watchLoans() {
   if (S.loanSub) return;
   S.loanSub = onSnapshot(D('summary', 'loanIndex'), snap => {
+    if (vanished(snap, S.loanIndex && { l: S.loanIndex }, 'loanIndex', d => { S.loanIndex = (d && d.l) || {}; })) return;
     const first = S.loanIndex == null;
     S.loanIndex = snap.exists() ? (snap.data().l || {}) : {};
     if (['home', 'loans', 'reminders'].includes(S.route) || (first && ['repayment', 'apply', 'yearend'].includes(S.route))) route();
@@ -1848,7 +1863,7 @@ function repayForm(mid) {
     <p class="lead">${esc(L.memberName)} <span class="muted">${F.memberNo(mid)}</span></p>
     <p class="muted">${t('outstanding')}: ${F.money(st.outstanding)}${st.next ? ' · ' + t('nextDue') + ': ' + F.fmtYMD(st.next.date) : ''}</p>
     ${st.dueNow > 0 ? `<p class="warn">${t('dueNowLine', { amount: F.money(st.dueNow) })}</p>` : ''}<div id="errs"></div>
-    ${field(t('amountIn', { cur: esc(S.settings.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${F.toInput(pre, dec)}">`, t('payAheadHint'))}
+    ${field(t('amountIn', { cur: esc(S.settings.currency) }), `<input id="e-amount" inputmode="decimal" autocomplete="off" value="${F.inputMoney(pre, dec)}">`, t('payAheadHint'))}
     ${field(t('paidInto'), seg('acct', [['cash', t('cash')], ['bank', t('bank')]], acct))}
     <div id="bankref"${acct === 'bank' ? '' : ' hidden'}>${field(t('bankRef'), `<input id="e-ref" maxlength="60">`)}</div>
     ${field(t('date'), `<input id="e-date" type="date" value="${F.today()}" max="${F.today()}">`)}
@@ -1908,7 +1923,7 @@ function downloadCSV(name, rows) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
-const major = v => F.toInput(v || 0, S.settings.decimals);
+const major = v => F.inputMoney(v || 0, S.settings.decimals);
 
 // ---------- cashbook ----------
 async function cashbook(month) {
@@ -2450,7 +2465,7 @@ async function yearEnd() {
 
     <section class="card"><h2>${t('dividendsTitle')}</h2><p class="muted">${t('dividendsIntro')}</p>
       ${sum.dividends ? `<p class="ok">${t('dividendsDone', { amount: F.money(sum.dividends) })}</p>` : holders.length ? `
-      ${field(t('dividendPool', { cur: esc(st.currency) }), `<input id="dv-pool" inputmode="decimal" value="${sum.surplus > 0 ? F.toInput(sum.surplus, st.decimals) : ''}">`, t('dividendPoolHint'))}
+      ${field(t('dividendPool', { cur: esc(st.currency) }), `<input id="dv-pool" inputmode="decimal" value="${sum.surplus > 0 ? F.inputMoney(sum.surplus, st.decimals) : ''}">`, t('dividendPoolHint'))}
       <button class="btn block" id="dv-prev">${t('previewDividends')}</button><div id="dv-out"></div>` : `<p class="muted">${t('noSavers')}</p>`}</section>
 
     <section class="card"><h2>${t('closeYearTitle', { label })}</h2><p>${t('closeYearIntro', { next: nextLabel })}</p>
@@ -2520,7 +2535,7 @@ async function closeYear(Y, from, to, sum) {
   if (!navigator.onLine) return toast(t('needsNet'));
   let newCur = null;
   if ($('#cy-cur').checked) {
-    const rate = Number($('#cy-rate').value);
+    const rate = F.parseRate($('#cy-rate').value);
     if (!(rate > 0)) return toast(t('errRate'));
     newCur = { currency: $('#cy-code').value, currencySymbol: $('#cy-sym').value.trim() || $('#cy-code').value, decimals: parseInt($('#cy-dec').value, 10), rate };
   }

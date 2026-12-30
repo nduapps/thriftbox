@@ -1,9 +1,10 @@
 // ThriftBox service worker: keeps the app itself on the phone so it opens without internet.
 // When you upload a new version, change the number below so phones pick up the new files.
-const VERSION = 'thriftbox-v6.0.0';
+const VERSION = 'thriftbox-v6.1.0';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
-  './js/app.js', './js/format.js', './js/lang-en-GB.js', './js/countries.js', './js/firebase-config.js',
+  './js/start.js', './js/i18n.js', './js/app.js', './js/format.js', './js/lang-en-GB.js', './js/countries.js', './js/firebase-config.js',
+  './js/lang/es.js', './js/lang/fr.js', './js/lang/ha.js', './js/lang/pt.js', './js/lang/sw.js',
   './icons/icon-192.png', './icons/icon-512.png'
 ];
 const FIREBASE = 'https://www.gstatic.com/firebasejs/';
