@@ -185,3 +185,29 @@ textarea:focus { outline: 3px solid #9fd3b6; border-color: var(--green); }
 }
 .card > h2:first-child { margin-top: 0; }
 .list a.plain { display: inline; min-height: 0; padding: 0; color: var(--text); }
+
+/* Drop-downs */
+.fold { background: #fff; border: 1px solid var(--line); border-radius: 12px; margin-bottom: 10px; }
+.tiles + .fold { margin-top: 10px; }
+.fold > summary { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 8px 16px; font-weight: 700; color: var(--green-dark); cursor: pointer; list-style: none; -webkit-tap-highlight-color: transparent; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::after { content: ""; flex: none; width: 9px; height: 9px; margin: -4px 4px 0 0; border: solid var(--green); border-width: 0 3px 3px 0; transform: rotate(45deg); }
+.fold[open] > summary::after { transform: rotate(225deg); margin-top: 5px; }
+.fold > summary:focus-visible { outline: 3px solid #9fd3b6; border-radius: 10px; }
+.fold > summary .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.fold > summary small { display: block; font-weight: 400; color: var(--muted); }
+.foldbody { padding: 0 16px 16px; }
+.foldbody > .list { margin: 0; }
+.fold.flush > .foldbody { padding: 0; }
+.fold.flush > .foldbody > .list { border-width: 1px 0 0; border-radius: 0 0 12px 12px; }
+.fold.flush .list a { padding-left: 28px; min-height: 52px; }
+.foldbody .tile { min-height: 84px; background: #f6f8f7; }
+.fold.inner { margin: 12px 0 0; }
+.fold.menu { border: 2px solid var(--green); border-radius: 10px; margin: 10px 0 0; }
+.fold.menu > summary { min-height: 48px; color: var(--green); }
+.fold.menu > .foldbody { padding: 0 12px 12px; }
+.tight { margin: 0; }
+@media print { .fold { border: 0; } .fold > summary::after { display: none; } }
+.tiles { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.tile .lbl { overflow-wrap: anywhere; hyphens: auto; }
+@media (max-width: 359px) { .tile { padding: 12px 10px; } .tile .num.sm { font-size: 1rem; } .tile .num.xs { font-size: .9rem; } }

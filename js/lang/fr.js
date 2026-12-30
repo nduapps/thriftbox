@@ -707,5 +707,17 @@ export const L = {
   deleteStopped: 'Suppression arrêtée : {reason} Ouvrez la coopérative dans la liste pour terminer.',
   deleteMe: 'Supprimer mon compte ThriftBox',
   confirmDeleteMe: 'Quitter toutes vos coopératives et supprimer votre compte ThriftBox ? Les données qu\'une coopérative garde sur vous restent dans cette coopérative.',
-  deleteMeAdmin: 'Vous êtes Admin de {name}. Transmettez d\'abord le rôle d\'Admin ou supprimez cette coopérative.'
+  deleteMeAdmin: 'Vous êtes Admin de {name}. Transmettez d\'abord le rôle d\'Admin ou supprimez cette coopérative.',
+  grpPeople: 'Personnes',
+  grpMoney: 'Argent et rapports',
+  langHelp: 'Langue et aide',
+  myAccount: 'Mon compte',
+  moreFigures: 'Autres chiffres',
+  otherEntry: 'Autre opération',
+  moreOptions: 'Autres options',
+  memberDetails: 'Détails du membre',
+  moreDetails: 'Plus de détails',
+  loanDetails: 'Détails du prêt',
+  howTo: 'Comment faire',
+  setupTap: 'Touchez un titre pour modifier ce qu\'il contient. Vous pouvez aussi le faire plus tard.'
 };

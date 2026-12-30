@@ -734,5 +734,19 @@ export const L = {
   deleteStopped: 'Deleting stopped: {reason} Open the society from the list to finish.',
   deleteMe: 'Delete my ThriftBox account',
   confirmDeleteMe: 'Leave all your societies and delete your ThriftBox account? Records that a society keeps about you stay with that society.',
-  deleteMeAdmin: 'You are an Admin of {name}. Hand over the Admin role or delete that society first.'
+  deleteMeAdmin: 'You are an Admin of {name}. Hand over the Admin role or delete that society first.',
+
+  // Drop-downs
+  grpPeople: 'People',
+  grpMoney: 'Money and reports',
+  langHelp: 'Language and help',
+  myAccount: 'My account',
+  moreFigures: 'More figures',
+  otherEntry: 'Other entry',
+  moreOptions: 'More options',
+  memberDetails: 'Member details',
+  moreDetails: 'More details',
+  loanDetails: 'Loan details',
+  howTo: 'How to do this',
+  setupTap: 'Tap a heading to change what is in it. You can also do this later.',
 };

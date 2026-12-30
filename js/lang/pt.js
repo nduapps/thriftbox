@@ -707,5 +707,17 @@ export const L = {
   deleteStopped: 'A eliminação parou: {reason} Abra a cooperativa na lista para terminar.',
   deleteMe: 'Eliminar a minha conta ThriftBox',
   confirmDeleteMe: 'Sair de todas as suas cooperativas e eliminar a sua conta ThriftBox? Os registos que uma cooperativa guarda sobre si ficam nessa cooperativa.',
-  deleteMeAdmin: 'É Admin de {name}. Passe primeiro a função de Admin a outra pessoa ou elimine essa cooperativa.'
+  deleteMeAdmin: 'É Admin de {name}. Passe primeiro a função de Admin a outra pessoa ou elimine essa cooperativa.',
+  grpPeople: 'Pessoas',
+  grpMoney: 'Dinheiro e relatórios',
+  langHelp: 'Idioma e ajuda',
+  myAccount: 'A minha conta',
+  moreFigures: 'Mais valores',
+  otherEntry: 'Outro movimento',
+  moreOptions: 'Mais opções',
+  memberDetails: 'Dados do membro',
+  moreDetails: 'Mais dados',
+  loanDetails: 'Dados do empréstimo',
+  howTo: 'Como fazer',
+  setupTap: 'Toque num título para alterar o que contém. Também pode fazê-lo mais tarde.'
 };

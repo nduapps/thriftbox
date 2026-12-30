@@ -11,7 +11,7 @@ import { L, LANGS, chosenLang, chooseLang } from './i18n.js';
 import { COUNTRIES, phoneCountry, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '6.1.0';
+const APP_VERSION = '6.2.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -21,6 +21,32 @@ const $$ = s => document.querySelectorAll(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const opt = (v, label, sel) => `<option value="${esc(v)}"${String(v) === String(sel ?? '') ? ' selected' : ''}>${esc(label)}</option>`;
 const field = (label, input, hint = '') => `<label class="field"><span>${label}</span>${input}${hint ? `<small>${hint}</small>` : ''}</label>`;
+// Drop-downs. "group" lets only one of a set be open; the choice is remembered while the app is open.
+const FOLDS = {};
+const fold = (key, title, body, o = {}) => {
+  const id = S.route + '/' + key, open = FOLDS[id] ?? !!o.open;
+  return `<details class="fold ${o.cls || ''}" data-fold="${esc(id)}"${o.group ? ` data-group="${o.group}"` : ''}${open ? ' open' : ''}><summary><span class="grow"><span>${title}</span>${o.sub !== undefined ? `<small id="sum-${key}">${o.sub}</small>` : ''}</span></summary><div class="foldbody">${body}</div></details>`;
+};
+const menu = (key, title, body) => body.trim() ? fold(key, title, body, { cls: 'menu noprint' }) : '';
+const links = items => `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}</span></a></li>`).join('')}</ul>`;
+const closeOthers = d => { if (d.dataset.group) $$(`details[data-group="${d.dataset.group}"][open]`).forEach(x => { if (x !== d) { x.open = false; FOLDS[x.dataset.fold] = false; } }); };
+document.addEventListener('click', e => {
+  const sm = e.target.closest && e.target.closest('summary'), d = sm && sm.parentElement;
+  if (!d || !d.dataset.fold) return;
+  FOLDS[d.dataset.fold] = !d.open;
+  if (d.open) return;
+  const top = sm.getBoundingClientRect().top;
+  closeOthers(d);
+  window.scrollBy(0, sm.getBoundingClientRect().top - top); // keep the tapped heading under the finger
+});
+// A mistake inside a closed drop-down: open it, so the person can see the field.
+function showField(id) {
+  const el = document.getElementById(id), d = el && el.closest('details');
+  if (d && !d.open) { closeOthers(d); d.open = true; FOLDS[d.dataset.fold] = true; }
+}
+let printed = [];
+addEventListener('beforeprint', () => { printed = [...$$('#view details:not([open]):not(.noprint)')]; printed.forEach(d => { d.open = true; }); });
+addEventListener('afterprint', () => { printed.forEach(d => { d.open = false; }); printed = []; });
 const loadingHtml = () => `<p class="muted center pad">${t('loading')}</p>`;
 const go = r => { if (location.hash === '#/' + r) route(); else location.hash = '#/' + r; };
 
@@ -185,16 +211,18 @@ function openSociety(sid) {
 function pickSociety() {
   closeSociety(); S.route = 'pick';
   const list = S.mine || [], canStart = S.config.newSocieties !== false;
+  // Someone who already has a society rarely needs these two, so they start closed.
+  const part = (k, title, body) => list.length ? fold(k, title, body, { group: 'pick' }) : `<section class="card"><h2>${title}</h2>${body}</section>`;
   view(`<section class="card"><h1>${list.length ? t('mySocieties') : t('welcomeTitle')}</h1><p>${list.length ? t('pickIntro') : t('welcomeIntro')}</p>
     ${list.length ? `<ul class="list">${list.map(x => `<li><a href="#" data-open="${esc(x.sid)}"><span>${esc(x.name)}</span></a></li>`).join('')}</ul>` : ''}</section>
-    <section class="card"><h2>${t('joinTitle')}</h2><p class="muted">${t('joinIntro')}</p>
+    ${part('join', t('joinTitle'), `<p class="muted">${t('joinIntro')}</p>
     ${field(t('joinCode'), '<input id="j-code" autocomplete="off" autocapitalize="characters">')}
-    <button class="btn block" id="j-go">${t('joinGo')}</button></section>
-    <section class="card"><h2>${t('startTitle')}</h2><p class="muted">${canStart ? t('startIntro') : t('startPaused')}</p>
-    ${canStart ? `<button class="btn primary block big" id="st-go">${t('startGo')}</button><p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` : ''}</section>
-    <section class="card"><p class="muted">${t('signedInAs', { email: esc(S.email) })}</p>
-    <p class="muted small">${t('recordsOnly')}</p>${langHtml()}${linksHtml()}
-    <button class="btn block" id="delme">${t('deleteMe')}</button>${signOutBtn()}</section>`);
+    <button class="btn block" id="j-go">${t('joinGo')}</button>`)}
+    ${part('start', t('startTitle'), `<p class="muted">${canStart ? t('startIntro') : t('startPaused')}</p>
+    ${canStart ? `<button class="btn primary block big" id="st-go">${t('startGo')}</button><p class="center"><a href="#" id="restore-link">${t('restoreInstead')}</a></p>` : ''}`)}
+    ${fold('lang', '🌐 ' + t('langHelp'), `${langHtml()}<p class="muted small">${t('recordsOnly')}</p>${linksHtml()}`, { group: 'pick' })}
+    ${fold('acct', t('myAccount'), `<p class="muted">${t('signedInAs', { email: esc(S.email) })}</p>${signOutBtn()}
+    <button class="btn block" id="delme">${t('deleteMe')}</button>`, { group: 'pick' })}`);
   wireSignOut();
   $('#delme').onclick = deleteMe;
   $$('[data-open]').forEach(a => { a.onclick = ev => { ev.preventDefault(); openSociety(a.dataset.open); }; });
@@ -457,6 +485,7 @@ function dueDayOptions(freq, sel) {
 }
 
 function settingsForm(isNew) {
+  Object.keys(FOLDS).forEach(k => { if (/^(settings|setup)\//.test(k)) delete FOLDS[k]; });
   const s = isNew ? defaultSettings() : S.settings;
   const locked = !isNew && s.currencyLocked;
   const dis = locked ? ' disabled' : '';
@@ -467,39 +496,46 @@ function settingsForm(isNew) {
 
   view(`<section class="card"><h1>${isNew ? t('setupTitle') : t('settingsTitle')}</h1>
     ${isNew ? `<p>${t('setupIntro')}</p>` : ''}<div id="errs"></div>
-    <h2>${t('secSociety')}</h2>
     ${field(t('setName'), `<input id="s-name" maxlength="100" value="${esc(s.name)}">`)}
     ${isNew ? field(t('adminNameLabel'), `<input id="s-adminName" maxlength="80" value="${esc(S.user.displayName || '')}">`) : ''}
-    <h2>${t('secMoney')}</h2>
+    ${isNew ? `<p class="muted">${t('setupTap')}</p>` : ''}
+    ${fold('money', t('secMoney'), `
     ${field(t('setCountry'), `<select id="s-country"${dis}>${countries.map(([c, n]) => opt(c, n, s.country)).join('')}${opt('XX', t('countryOther'), s.country)}</select>`, locked ? '' : t('countryHint'))}
     ${field(t('setCurrency'), `<select id="s-currency"${dis}>${currencies.map(c => opt(c, c, s.currency)).join('')}</select>`)}
     ${field(t('setSymbol'), `<input id="s-currencySymbol" maxlength="6" value="${esc(s.currencySymbol)}"${dis}>`)}
     ${field(t('setDecimals'), `<select id="s-decimals"${dis}>${[0, 1, 2, 3].map(n => opt(n, n, dec)).join('')}</select>`, locked ? t('currencyLocked') : '')}
     ${field(t('setTimeZone'), `<select id="s-timeZone">${zones.map(z => opt(z, z.replace(/_/g, ' '), s.timeZone)).join('')}</select>`)}
     ${field(t('setDateFormat'), `<select id="s-dateFormat">${DATE_FORMATS.map(f => opt(f, f + '  (' + F.fmtYMD('2026-03-25', f) + ')', s.dateFormat)).join('')}</select>`)}
-    ${field(t('setPhoneCode'), `<input id="s-phoneCode" inputmode="tel" maxlength="5" value="${esc(s.phoneCode)}">`)}
-    <h2>${t('secSavings')}</h2>
+    ${field(t('setPhoneCode'), `<input id="s-phoneCode" inputmode="tel" maxlength="5" value="${esc(s.phoneCode)}">`)}`, { group: 'set', sub: '' })}
+    ${fold('savings', t('secSavings'), `
     ${field(t('setContribution'), `<input id="s-contributionAmount" inputmode="decimal" value="${F.inputMoney(s.contributionAmount, dec)}">`)}
     ${field(t('setFrequency'), `<select id="s-frequency">${opt('weekly', t('weekly'), s.frequency)}${opt('monthly', t('monthly'), s.frequency)}</select>`)}
     ${field(t('setDueDay'), `<select id="s-dueDay">${dueDayOptions(s.frequency, s.dueDay)}</select>`, t('dueDayHint'))}
     ${field(t('setDuesStart'), `<input id="s-duesStart" type="date" value="${esc(s.duesStart || duesStartDefault(s))}">`, t('duesStartHint'))}
-    ${field(t('setShareCapital'), `<span class="chk"><input type="checkbox" id="s-shareCapital"${s.shareCapital ? ' checked' : ''}> ${t('shareCapitalHint')}</span>`)}
-    <h2>${t('secLoans')}</h2>
+    ${field(t('setShareCapital'), `<span class="chk"><input type="checkbox" id="s-shareCapital"${s.shareCapital ? ' checked' : ''}> ${t('shareCapitalHint')}</span>`)}`, { group: 'set', sub: '' })}
+    ${fold('loans', t('secLoans'), `
     ${field(t('setInterest'), `<input id="s-interestRate" inputmode="decimal" value="${F.percentInput(s.interestBp)}">`, t('interestHint'))}
     ${field(t('setRatePeriod'), `<select id="s-ratePeriod">${opt('month', t('perMonth'), s.ratePeriod)}${opt('year', t('perYear'), s.ratePeriod)}</select>`)}
     ${field(t('setTermUnit'), `<select id="s-termUnit">${opt('months', t('months'), s.termUnit)}${opt('weeks', t('weeks'), s.termUnit)}</select>`)}
-    ${field(t('setMultiple'), `<input id="s-loanMultiple" inputmode="decimal" value="${esc(F.showRate(s.loanMultiple))}">`, t('multipleHint'))}
-    <h2>${t('secOther')}</h2>
+    ${field(t('setMultiple'), `<input id="s-loanMultiple" inputmode="decimal" value="${esc(F.showRate(s.loanMultiple))}">`, t('multipleHint'))}`, { group: 'set', sub: '' })}
+    ${fold('other', t('secOther'), `
     ${field(t('setExpenseLimit'), `<input id="s-expenseLimit" inputmode="decimal" value="${F.inputMoney(s.expenseLimit, dec)}">`, t('expenseLimitHint'))}
-    ${field(t('setYearStart'), `<select id="s-yearStartMonth">${Array.from({ length: 12 }, (_, i) => opt(i + 1, F.monthName(i + 1), s.yearStartMonth)).join('')}</select>`)}
-    ${isNew ? '' : `<h2>${t('secCategories')}</h2><p class="muted">${t('categoriesIntro')}</p><ul id="catlist" class="list"></ul>
+    ${field(t('setYearStart'), `<select id="s-yearStartMonth">${Array.from({ length: 12 }, (_, i) => opt(i + 1, F.monthName(i + 1), s.yearStartMonth)).join('')}</select>`)}`, { group: 'set' })}
+    ${isNew ? '' : fold('cats', t('secCategories'), `<p class="muted">${t('categoriesIntro')}</p><ul id="catlist" class="list"></ul>
       <div class="toolbar"><input id="cat-new" maxlength="40" placeholder="${t('newCategory')}">
       <select id="cat-dir" style="width:auto">${opt('out', t('moneyOut'), 'out')}${opt('in', t('moneyIn'), '')}</select></div>
-      <button class="btn block" id="cat-add">${t('addCategory')}</button>`}
+      <button class="btn block" id="cat-add">${t('addCategory')}</button>`, { group: 'set' })}
     <div class="btnrow"><button class="btn primary big" id="save">${isNew ? t('createSociety') : t('save')}</button>
     ${isNew ? '' : `<a class="btn" href="#/more">${t('cancel')}</a>`}</div>
     ${isNew ? `<button class="btn block" id="set-back">${t('back')}</button>` : ''}</section>`);
 
+  // Closed headings show what is chosen inside.
+  const val = id => $('#s-' + id).value, chosen = id => $('#s-' + id).selectedOptions[0]?.textContent || '';
+  const sums = () => {
+    $('#sum-money').textContent = `${chosen('country')} · ${val('currency')} (${val('currencySymbol')})`;
+    $('#sum-savings').textContent = `${val('currencySymbol')} ${val('contributionAmount')} · ${chosen('frequency')}`;
+    $('#sum-loans').textContent = `${val('interestRate')}% · ${chosen('ratePeriod')}`;
+  };
   if (isNew) $('#set-back').onclick = pickSociety;
   if (!locked) {
     $('#s-country').onchange = e => {
@@ -529,12 +565,15 @@ function settingsForm(isNew) {
       $('#cat-new').value = ''; drawCats(); toast(t('catAddedSave'));
     };
   }
+  sums(); $$('#view .fold').forEach(d => d.addEventListener('change', sums));
   $('#save').onclick = () => isNew ? createSociety() : saveSettings();
 }
 
 function readSettings() {
   const g = id => ($('#s-' + id)?.value ?? '').trim();
   const errs = [], d = {};
+  let shown = false;
+  const bad = (id, msg) => { errs.push(msg); if (!shown) { shown = true; showField('s-' + id); } };
   d.name = g('name'); if (!d.name) errs.push(t('errSocietyName'));
   d.country = g('country'); d.currency = g('currency');
   d.currencySymbol = g('currencySymbol') || d.currency;
@@ -542,20 +581,20 @@ function readSettings() {
   d.timeZone = g('timeZone'); d.dateFormat = g('dateFormat');
   d.phoneCode = g('phoneCode').replace(/[^\d+]/g, '');
   if (!d.phoneCode.startsWith('+')) d.phoneCode = '+' + d.phoneCode;
-  if (!/^\+\d{1,4}$/.test(d.phoneCode)) errs.push(t('errPhoneCode'));
+  if (!/^\+\d{1,4}$/.test(d.phoneCode)) bad('phoneCode', t('errPhoneCode'));
   d.contributionAmount = F.parseMoney(g('contributionAmount') || '0', d.decimals);
-  if (Number.isNaN(d.contributionAmount)) errs.push(t('errAmount', { field: t('setContribution') }));
+  if (Number.isNaN(d.contributionAmount)) bad('contributionAmount', t('errAmount', { field: t('setContribution') }));
   d.frequency = g('frequency'); d.dueDay = parseInt(g('dueDay'), 10);
   d.shareCapital = $('#s-shareCapital').checked;
   d.duesStart = g('duesStart');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.duesStart)) errs.push(t('errDuesStart'));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.duesStart)) bad('duesStart', t('errDuesStart'));
   d.interestBp = F.parsePercent(g('interestRate') || '0');
-  if (Number.isNaN(d.interestBp)) errs.push(t('errRate'));
+  if (Number.isNaN(d.interestBp)) bad('interestRate', t('errRate'));
   d.ratePeriod = g('ratePeriod'); d.termUnit = g('termUnit');
   d.loanMultiple = F.parseRate(g('loanMultiple'));
-  if (!(d.loanMultiple > 0 && d.loanMultiple <= 100)) errs.push(t('errMultiple'));
+  if (!(d.loanMultiple > 0 && d.loanMultiple <= 100)) bad('loanMultiple', t('errMultiple'));
   d.expenseLimit = F.parseMoney(g('expenseLimit') || '0', d.decimals);
-  if (Number.isNaN(d.expenseLimit)) errs.push(t('errAmount', { field: t('setExpenseLimit') }));
+  if (Number.isNaN(d.expenseLimit)) bad('expenseLimit', t('errAmount', { field: t('setExpenseLimit') }));
   d.yearStartMonth = parseInt(g('yearStartMonth'), 10);
   if ($('#catlist')) d.cats = S.editCats || [];
   return { d, errs };
@@ -622,18 +661,15 @@ function home() {
   const count = S.index ? indexRows().filter(r => r.status === 'active').length : null;
   const tt = S.money ? (S.money.t || {}) : null;
   const m = v => tt ? F.money(v || 0) : '…';
-  const tiles = [['tileMembers', count == null ? '…' : String(count), '#/members'],
-    ['tileSavings', m(tt && tt.savings), '#/savings'], ['tileLoans', m(tt && tt.loansOut), '#/loans'],
-    ['tileRepaymentsMonth', m(tt && S.money.rm && S.money.rm[F.today().slice(0, 7)]), '#/loans'],
+  const main = [['tileSavings', m(tt && tt.savings), '#/savings'], ['tileLoans', m(tt && tt.loansOut), '#/loans'],
     ['tileCash', m(tt && tt.cash), '#/savings', tt ? t('bankLine', { amount: F.money(tt.bank || 0) }) : ''],
     ['tileOverdue', S.loanIndex && S.money ? String(activeLoans().filter(r => r.st.overdue).length) : '…', '#/loans']];
-  view(`<section class="tiles">${tiles.map(([k, v, href, sub]) => href
-    ? `<a class="tile" href="${href}"><span class="num${String(v).length > 12 ? ' xs' : String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`
-    : `<div class="tile off"><span class="num">—</span><span class="lbl">${t(k)}</span><small>${t('comingSoon')}</small></div>`).join('')}</section>
-    <ul class="list mt"><li><a href="#/reminders"><span>${t('navReminders')}</span><small>${t('remindersSub')}</small></a></li>
-      <li><a href="#/cashbook"><span>${t('navCashbook')}</span><small>${t('cashbookSub')}</small></a></li>
-      <li><a href="#/reports"><span>${t('navReports')}</span><small>${t('reportsSub')}</small></a></li>
-      <li><a href="#/notes"><span>${t('navNotes')}</span><small>${t('notesSub')}</small></a></li></ul>`);
+  const extra = [['tileMembers', count == null ? '…' : String(count), '#/members'],
+    ['tileRepaymentsMonth', m(tt && S.money.rm && S.money.rm[F.today().slice(0, 7)]), '#/loans']];
+  const tile = ([k, v, href, sub]) => `<a class="tile" href="${href}"><span class="num${String(v).length > 12 ? ' xs' : String(v).length > 8 ? ' sm' : ''}">${v}</span><span class="lbl">${t(k)}</span>${sub ? `<small>${sub}</small>` : ''}</a>`;
+  view(`<section class="tiles">${main.map(tile).join('')}</section>
+    ${fold('figures', t('moreFigures'), `<div class="tiles">${extra.map(tile).join('')}</div>`)}
+    ${links([['reminders', 'navReminders'], ['cashbook', 'navCashbook'], ['reports', 'navReports']])}`);
 }
 
 // ---------- members ----------
@@ -676,12 +712,12 @@ async function memberView(id) {
   }
   if (leftScreen(n0)) return;
   const d = m.data();
-  const rows = [[t('memberId'), F.memberNo(id)], [t('status'), t(d.status)], [t('joinDate'), F.fmtYMD(d.joinDate)],
+  const rows = [[t('joinDate'), F.fmtYMD(d.joinDate)],
     [t('regularAmount'), d.regularAmount == null ? t('usesDefault', { amount: F.money(S.settings.contributionAmount) }) : F.money(d.regularAmount)]];
   if (c) rows.push([t('email'), c.email || '—'], [t('phone'), c.phone || '—'], [t('nokName'), c.nokName || '—'], [t('nokPhone'), c.nokPhone || '—']);
-  view(`<section class="card"><h1>${esc(d.name)}</h1>
-    <dl class="dl">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
-    ${canRecord() ? `<a class="btn primary block" href="#/member-edit/${id}">${t('edit')}</a>` : ''}</section>
+  view(`<section class="card"><div class="row-between"><div><h1 class="tight">${esc(d.name)}</h1><span class="muted">${F.memberNo(id)} · ${t(d.status)}</span></div>
+    ${canRecord() ? `<a class="btn small" href="#/member-edit/${id}">${t('edit')}</a>` : ''}</div>
+    ${fold('details', t('memberDetails'), `<dl class="dl">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`, { cls: 'inner' })}</section>
     <section class="card" id="pbcard"><div class="row-between"><h2>${t('passbook')}</h2>
       <button class="btn small" id="pbprint">${t('print')}</button></div><div id="passbook">${loadingHtml()}</div></section>`);
   $('#pbprint').onclick = () => window.print();
@@ -712,11 +748,12 @@ async function memberForm(id) {
     ${field(t('name'), `<input id="m-name" maxlength="100" autocomplete="off" value="${esc(d.name)}">`)}
     ${field(t('googleEmail'), `<input id="m-email" type="email" inputmode="email" autocomplete="off" value="${esc(c.email)}">`, t('googleEmailHint'))}
     ${field(t('phone'), `<input id="m-phone" type="tel" value="${esc(c.phone)}">`, t('phoneHint', { code: esc(S.settings.phoneCode) }))}
+    ${id ? field(t('status'), `<select id="m-status">${opt('active', t('active'), d.status)}${opt('inactive', t('inactive'), d.status)}</select>`) : ''}
+    ${fold('details', t('moreDetails'), `
     ${field(t('nokName'), `<input id="m-nokName" maxlength="100" value="${esc(c.nokName)}">`)}
     ${field(t('nokPhone'), `<input id="m-nokPhone" type="tel" value="${esc(c.nokPhone)}">`)}
     ${field(t('joinDate'), `<input id="m-joinDate" type="date" value="${esc(d.joinDate)}">`)}
-    ${field(t('regularAmount'), `<input id="m-regular" inputmode="decimal" placeholder="${F.inputMoney(S.settings.contributionAmount, dec)}" value="${d.regularAmount == null ? '' : F.inputMoney(d.regularAmount, dec)}">`, t('regularHint', { amount: esc(defAmt) }))}
-    ${id ? field(t('status'), `<select id="m-status">${opt('active', t('active'), d.status)}${opt('inactive', t('inactive'), d.status)}</select>`) : ''}
+    ${field(t('regularAmount'), `<input id="m-regular" inputmode="decimal" placeholder="${F.inputMoney(S.settings.contributionAmount, dec)}" value="${d.regularAmount == null ? '' : F.inputMoney(d.regularAmount, dec)}">`, t('regularHint', { amount: esc(defAmt) }))}`, { cls: 'inner', sub: `${t('nokName')}, ${t('joinDate')}, ${t('regularAmount')}` })}
     ${id ? '' : `<label class="chk"><input type="checkbox" id="m-consent"> ${t('consentLine')}</label>`}
     ${!id && isAdmin() ? `<label class="chk"><input type="checkbox" id="m-signin" checked> ${t('allowSignIn')}</label>` : ''}
     <div class="btnrow"><button class="btn primary big" id="save">${t('save')}</button>
@@ -739,11 +776,11 @@ async function saveMember(id, d, c) {
   if (email && !EMAIL_RE.test(email)) errs.push(t('errEmail'));
   const phone = F.phone(g('phone'), code); if (phone === null) errs.push(t('errPhone', { field: t('phone') }));
   const nokName = g('nokName');
-  const nokPhone = F.phone(g('nokPhone'), code); if (nokPhone === null) errs.push(t('errPhone', { field: t('nokPhone') }));
-  const joinDate = g('joinDate'); if (!/^\d{4}-\d{2}-\d{2}$/.test(joinDate)) errs.push(t('errJoinDate'));
+  const nokPhone = F.phone(g('nokPhone'), code); if (nokPhone === null) { errs.push(t('errPhone', { field: t('nokPhone') })); showField('m-nokPhone'); }
+  const joinDate = g('joinDate'); if (!/^\d{4}-\d{2}-\d{2}$/.test(joinDate)) { errs.push(t('errJoinDate')); showField('m-joinDate'); }
   const rs = g('regular');
   const regularAmount = rs === '' ? null : F.parseMoney(rs, S.settings.decimals);
-  if (Number.isNaN(regularAmount)) errs.push(t('errAmount', { field: t('regularAmount') }));
+  if (Number.isNaN(regularAmount)) { errs.push(t('errAmount', { field: t('regularAmount') })); showField('m-regular'); }
   if (!id && !$('#m-consent').checked) errs.push(t('errConsent'));
   if ((!id || (d.status !== 'active' && $('#m-status').value === 'active')) && overFreeLimit(1)) errs.push(t('errFreeLimit', { n: S.config.freeLimit ?? 20 }));
   if (showErrs(errs)) return;
@@ -798,22 +835,23 @@ async function saveMember(id, d, c) {
 
 // ---------- more ----------
 function more() {
-  const items = [];
-  if (isAdmin()) items.push(['settings', 'navSettings'], ['users', 'navUsers'], ['requests', 'navRequests'], ['invite', 'navInvite'], ['import', 'navImport']);
-  if (isApprover()) items.push(['approvals', 'navApprovals']);
-  items.push(['reminders', 'navReminders'], ['notes', 'navNotes']);
-  if (isAdmin()) items.push(['yearend', 'navYearEnd'], ['backup', 'navBackup'], ['conflicts', 'navConflicts']);
-  const failedN = failedList().length;
-  if (failedN) items.unshift(['notsaved', 'navNotSaved']);
-  if (canReadAll()) items.push(['cashbook', 'navCashbook'], ['reports', 'navReports']);
-  if (canSeeLog()) items.push(['log', 'navLog']);
-  items.push(isAdmin() ? ['deletesociety', 'navDeleteSociety'] : ['leave', 'navLeave']);
-  view(`<section class="card"><p><strong>${esc(S.settings.name)}</strong></p><p>${t('signedInAs', { email: esc(S.email) })}</p><p class="muted">${t('yourRole', { role: t('role_' + role()) })}</p>
+  const admin = isAdmin(), failedN = failedList().length;
+  const people = admin ? [['users', 'navUsers'], ['requests', 'navRequests'], ['invite', 'navInvite'], ['import', 'navImport']] : [];
+  const money = [...(canReadAll() ? [['cashbook', 'navCashbook'], ['reports', 'navReports']] : []), ['reminders', 'navReminders'],
+    ...(isApprover() ? [['approvals', 'navApprovals']] : []), ...(admin ? [['yearend', 'navYearEnd']] : [])];
+  const society = [...(admin ? [['settings', 'navSettings']] : []), ['notes', 'navNotes'],
+    ...(admin ? [['backup', 'navBackup'], ['conflicts', 'navConflicts']] : []), ...(canSeeLog() ? [['log', 'navLog']] : [])];
+  const group = (k, title, items) => items.length ? fold(k, title, links(items), { group: 'more', cls: 'flush' }) : '';
+  const one = { group: 'more' };
+  view(`<section class="card"><div class="row-between"><div><strong>${esc(S.settings.name)}</strong><br><span class="muted">${t('yourRole', { role: t('role_' + role()) })}</span></div>
+    <button class="btn small" id="switch">${t('switchSociety')}</button></div></section>
+    ${failedN ? `<ul class="list"><li><a href="#/notsaved"><span>${t('navNotSaved')} (${failedN})</span></a></li></ul>` : ''}
+    ${role() === 'member' ? links([['reminders', 'navReminders'], ['notes', 'navNotes']])
+    : group('people', t('grpPeople'), people) + group('money', t('grpMoney'), money) + group('society', t('secSociety'), society)}
+    ${fold('lang', '🌐 ' + t('langHelp'), `${langHtml()}${linksHtml()}<p class="muted small">${t('recordsOnly')}</p><p class="muted small">${t('aboutLine', { v: APP_VERSION })}</p>`, one)}
+    ${fold('acct', t('myAccount'), `<p class="muted">${t('signedInAs', { email: esc(S.email) })}</p>
     ${S.config.premiumOn === true && S.plan ? `<p class="muted">${t('planLine', { plan: t('plan_' + S.plan) })}</p>` : ''}
-    <button class="btn block" id="switch">${t('switchSociety')}</button></section>
-    ${items.length ? `<ul class="list">${items.map(([r, l]) => `<li><a href="#/${r}"><span>${t(l)}${r === 'notsaved' ? ' (' + failedN + ')' : ''}</span></a></li>`).join('')}</ul>` : ''}
-    <section class="card"><p class="muted">${t('aboutLine', { v: APP_VERSION })}</p>
-      <p class="muted small">${t('recordsOnly')}</p>${langHtml()}${linksHtml()}${signOutBtn()}</section>`);
+    ${signOutBtn()}<a class="btn block" href="#/${admin ? 'deletesociety' : 'leave'}">${t(admin ? 'navDeleteSociety' : 'navLeave')}</a>`, one)}`);
   wireSignOut();
   $('#switch').onclick = () => { localStorage.removeItem(lastKey()); history.replaceState(null, '', location.pathname); pickSociety(); };
 }
@@ -829,10 +867,11 @@ function users() {
   loadUsers();
 }
 async function loadUsers() {
+  const n0 = S.nav;
   const cons = [orderBy('name'), ...(usersCursor ? [startAfter(usersCursor)] : []), limit(50)];
   let s;
   try { s = await getDocs(query(C('access'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
-  const el = $('#ulist'); if (!el) return;
+  const el = $('#ulist'); if (!el || leftScreen(n0)) return;
   el.insertAdjacentHTML('beforeend', s.docs.map(x => {
     const d = x.data();
     return `<li><a href="#/user-edit/${encodeURIComponent(x.id)}"><span>${esc(d.name)}</span>
@@ -939,10 +978,11 @@ function logScreen() {
   loadLog();
 }
 async function loadLog() {
+  const n0 = S.nav;
   const cons = [orderBy('at', 'desc'), ...(logCursor ? [startAfter(logCursor)] : []), limit(30)];
   let s;
   try { s = await getDocs(query(C('log'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
-  const el = $('#loglist'); if (!el) return;
+  const el = $('#loglist'); if (!el || leftScreen(n0)) return;
   if (!s.docs.length && !logCursor) el.innerHTML = `<li class="empty">${t('noLog')}</li>`;
   el.insertAdjacentHTML('beforeend', s.docs.map(x => {
     const d = x.data({ serverTimestamps: 'estimate' });
@@ -1062,9 +1102,9 @@ const segVal = name => document.querySelector(`input[name="${name}"]:checked`)?.
 let entriesCursor = null;
 function savings() {
   if (!canReadAll()) return go('home');
-  view(`<section class="tiles" id="totals"></section>
+  view(`<section class="tiles" id="totals"></section>${fold('figures', t('moreFigures'), '<div class="tiles" id="totals2"></div>')}
     ${canRecord() ? `<div class="stack"><a class="btn primary big block" href="#/contribution">${t('recordContribution')}</a>
-      <div class="btnrow"><a class="btn" href="#/payment">${t('recordPayment')}</a><a class="btn" href="#/withdrawal">${t('recordWithdrawal')}</a></div></div>` : ''}
+      ${menu('other', t('otherEntry'), links([['payment', 'recordPayment'], ['withdrawal', 'recordWithdrawal']]))}</div>` : ''}
     <ul class="list"><li><a href="#/owing"><span>${t('owingList')}</span><small id="owingSum">…</small></a></li>
       <li><a href="#/approvals"><span>${t('pendingList')}</span><small id="pendSum">…</small></a></li></ul>
     <h2>${t('recentEntries')}</h2><ul id="elist" class="list"></ul>
@@ -1080,17 +1120,18 @@ function savings() {
 function savingsTotals() {
   const el = $('#totals'); if (!el) return;
   const tt = (S.money && S.money.t) || {};
-  const tiles = [['tileSavings', tt.savings], ...(S.settings.shareCapital ? [['tileShares', tt.shares]] : []),
-    ['tileFees', tt.fees], ['tileCashOnly', tt.cash], ['tileBank', tt.bank]];
-  el.innerHTML = tiles.map(([k, v]) => `<div class="tile"><span class="num sm">${S.money ? F.money(v || 0) : '…'}</span><span class="lbl">${t(k)}</span></div>`).join('');
+  const draw = tiles => tiles.map(([k, v]) => `<div class="tile"><span class="num sm">${S.money ? F.money(v || 0) : '…'}</span><span class="lbl">${t(k)}</span></div>`).join('');
+  el.innerHTML = draw([['tileSavings', tt.savings], ['tileCashOnly', tt.cash]]);
+  $('#totals2').innerHTML = draw([['tileBank', tt.bank], ['tileFees', tt.fees], ...(S.settings.shareCapital ? [['tileShares', tt.shares]] : [])]);
   const rows = owingRows(), total = rows.reduce((a, r) => a + r.owe, 0);
   const os = $('#owingSum'); if (os) os.textContent = rows.length ? t('owingSummary', { n: rows.length, amount: F.money(total) }) : t('nobodyOwes');
 }
 async function loadEntries() {
+  const n0 = S.nav;
   const cons = [orderBy('createdAt', 'desc'), ...(entriesCursor ? [startAfter(entriesCursor)] : []), limit(20)];
   let s;
   try { s = await getDocs(query(C('entries'), ...cons)); } catch (e) { return toast(friendlyError(e)); }
-  const el = $('#elist'); if (!el) return;
+  const el = $('#elist'); if (!el || leftScreen(n0)) return;
   if (!s.docs.length && !entriesCursor) el.innerHTML = `<li class="empty">${t('noEntries')}</li>`;
   el.insertAdjacentHTML('beforeend', s.docs.map(d => entryRow(d.data({ serverTimestamps: 'estimate' }))).join(''));
   if (s.docs.length) entriesCursor = s.docs[s.docs.length - 1];
@@ -1222,15 +1263,17 @@ async function receiptView(no) {
     } catch (err) { /* offline */ }
   }
   if (leftScreen(n0)) return;
+  delete FOLDS['receipt/options'];
   const canReverse = canRecord() && e.status === 'approved' && !e.reversedBy && !['reversal', 'writeoff', 'dividend'].includes(e.type) && e.year === S.settings.currentYear;
   view(`<section class="card"><h1>${t('receipt')}</h1><pre class="rtext">${esc(receiptText(e))}</pre>
-    <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button><button class="btn" id="copy">${t('copy')}</button></div>
+    <div class="btnrow"><button class="btn primary" id="share">${t('share')}</button></div>
     ${wa ? `<a class="btn block" href="${wa}" target="_blank" rel="noopener">${t('whatsappMember')}</a>` : ''}
     ${canRecord() && e.type === 'contribution' ? `<a class="btn block" href="#/contribution">${t('recordAnother')}</a>` : ''}
+    ${menu('options', t('moreOptions'), `<button class="btn block" id="copy">${t('copy')}</button>
     ${e.loanId ? `<a class="btn block" href="#/loan/${esc(e.loanId)}">${t('openLoan')}</a>` : ''}
     ${e.reverses ? `<a class="btn block" href="#/receipt/${esc(e.reverses)}">${t('openOriginal')}</a>` : ''}
     ${e.reversedBy ? `<a class="btn block" href="#/receipt/${esc(e.reversedBy)}">${t('openCorrection')}</a>` : ''}
-    ${canReverse ? `<div id="revbox"><button class="btn block" id="rev">${t('reverseEntry')}</button></div>` : ''}</section>`);
+    ${canReverse ? `<div id="revbox"><button class="btn block" id="rev">${t('reverseEntry')}</button></div>` : ''}`)}</section>`);
   const text = receiptText(e);
   $('#share').onclick = () => shareText(text);
   $('#copy').onclick = () => copyText(text);
@@ -1361,14 +1404,15 @@ let importRows = null;
 function importScreen() {
   if (!isAdmin()) return go('home');
   importRows = null;
-  view(`<section class="card"><h1>${t('importTitle')}</h1><p>${t('importIntro')}</p>
+  view(`<section class="card"><h1>${t('importTitle')}</h1>
+    ${fold('how', t('howTo'), `<p>${t('importIntro')}</p>`, { cls: 'inner' })}
     <button class="btn block" id="tpl">${t('downloadTemplate')}</button>
     ${field(t('chooseCsv'), `<input type="file" id="csv" accept=".csv,text/csv,text/plain">`)}
     <div id="preview"></div></section>
-    <section class="card"><h2>${t('openingCashTitle')}</h2><p class="muted">${t('openingCashIntro')}</p><div id="errs"></div>
+    ${fold('cash', t('openingCashTitle'), `<p class="muted">${t('openingCashIntro')}</p><div id="errs"></div>
     ${field(t('openingCash'), `<input id="oc-cash" inputmode="decimal" placeholder="0.00">`)}
     ${field(t('openingBank'), `<input id="oc-bank" inputmode="decimal" placeholder="0.00">`)}
-    <button class="btn primary block" id="ocsave">${t('saveOpeningCash')}</button></section>`);
+    <button class="btn primary block" id="ocsave">${t('saveOpeningCash')}</button>`)}`);
   $('#tpl').onclick = downloadTemplate;
   $('#csv').onchange = ev => { const f = ev.target.files[0]; if (f) f.text().then(previewImport); };
   $('#ocsave').onclick = saveOpeningCash;
@@ -1601,9 +1645,9 @@ function loans() {
   const sec = (title, list, fn) => list.length ? `<h2>${title} (${list.length})</h2><ul class="list">${list.map(fn).join('')}</ul>` : '';
   view(`<section class="tiles">
       <div class="tile"><span class="num sm">${F.money(tt.loansOut || 0)}</span><span class="lbl">${t('tileLoans')}</span></div>
-      <div class="tile"><span class="num sm">${F.money(tt.interest || 0)}</span><span class="lbl">${t('tileInterest')}</span></div>
-      <div class="tile"><span class="num sm">${F.money((S.money.rm || {})[month] || 0)}</span><span class="lbl">${t('tileRepaymentsMonth')}</span></div>
       <div class="tile"><span class="num sm">${overdue.length}</span><span class="lbl">${t('tileOverdue')}</span></div></section>
+    ${fold('figures', t('moreFigures'), `<div class="tiles"><div class="tile"><span class="num sm">${F.money(tt.interest || 0)}</span><span class="lbl">${t('tileInterest')}</span></div>
+      <div class="tile"><span class="num sm">${F.money((S.money.rm || {})[month] || 0)}</span><span class="lbl">${t('tileRepaymentsMonth')}</span></div></div>`)}
     ${canRecord() ? `<div class="stack"><a class="btn primary big block" href="#/repayment">${t('recordRepayment')}</a>
       <a class="btn block" href="#/apply">${t('newApplication')}</a></div>` : ''}
     ${sec(t('loanApplications'), applied, r => loanRow(r))}
@@ -1736,6 +1780,7 @@ async function loanView(id) {
   const st = S.settings, received = L.principal - L.interest;
   const hasSchedule = !!L.disburseDate;
   const state = hasSchedule ? loanState({ ...L, start: L.disburseDate }, L.repaid || 0) : null;
+  const deciding = ['applied', 'approved'].includes(L.status), dl = rows => `<dl class="dl">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`, kt = ['memberLabel', 'statusLabel', 'loanAmountShort', 'outstanding', 'nextDue'].map(k => t(k));
   const info = [[t('memberLabel'), `${L.memberName} (${F.memberNo(L.memberId)})`], [t('statusLabel'), t('ls_' + L.status)],
     [t('loanAmountShort'), F.money(L.principal)], [t('interestDeducted'), F.money(L.interest)], [t('amountReceived'), F.money(received)],
     [t('termLabel'), t('termText', { n: L.term, unit: t(L.termUnit) })], [t('guarantor'), L.guarantorName], [t('loanPurpose'), L.purpose || '—'],
@@ -1767,12 +1812,12 @@ async function loanView(id) {
   }
   if (L.status === 'active') {
     actions = `${canRecord() ? `<a class="btn primary big block" href="#/repayment/${L.memberId}">${t('recordRepayment')}</a>` : ''}
-      ${isAdmin() ? `<div id="wobox"><button class="btn block" id="l-wo">${t('writeOff')}</button></div>` : ''}`;
+      ${isAdmin() ? menu('options', t('moreOptions'), `<div id="wobox"><button class="btn block" id="l-wo">${t('writeOff')}</button></div>`) : ''}`;
   }
 
   const sched = hasSchedule ? (() => {
     let cum = 0;
-    return `<h2>${t('scheduleTitle')}</h2><table class="sched"><thead><tr><th>${t('date')}</th><th>${t('amountShort')}</th><th>${t('statusLabel')}</th></tr></thead><tbody>
+    return `<table class="sched"><thead><tr><th>${t('date')}</th><th>${t('amountShort')}</th><th>${t('statusLabel')}</th></tr></thead><tbody>
       ${schedule({ ...L, start: L.disburseDate }).map(s => {
         cum += s.amount;
         const paid = state.repaid >= cum, part = !paid && state.repaid > cum - s.amount;
@@ -1782,10 +1827,11 @@ async function loanView(id) {
       }).join('')}</tbody></table>`;
   })() : '';
 
-  view(`<section class="card"><h1>${t('loanTitle')}</h1><dl class="dl">${info.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+  view(`<section class="card"><h1>${t('loanTitle')}</h1>${dl(info.filter(x => kt.includes(x[0])))}
+    ${fold('details', t('loanDetails'), dl(info.filter(x => !kt.includes(x[0]))), { cls: 'inner', open: deciding })}
     ${actions}</section>
-    ${sched ? `<section class="card">${sched}</section>` : ''}
-    <section class="card"><h2>${t('loanEntries')}</h2><ul class="list" id="lentries"><li class="empty">${t('loading')}</li></ul></section>`);
+    ${sched ? fold('sched', t('scheduleTitle'), sched) : ''}
+    ${fold('entries', t('loanEntries'), `<ul class="list" id="lentries"><li class="empty">${t('loading')}</li></ul>`)}`);
 
   if ($('#l-ok')) $('#l-ok').onclick = () => decideLoan(L, true);
   if ($('#l-no')) $('#l-no').onclick = () => {
@@ -1961,8 +2007,8 @@ async function cashbook(month) {
       <tr class="tot"><td>${t('closingLine')}</td><td>${F.money(close.cash)}</td><td>${F.money(close.bank)}</td></tr></tbody></table>
     <p class="muted small">${t('cashbookCurrency', { cur: esc(S.settings.currency) })}</p>
     ${canRecord() ? `<div class="btnrow"><a class="btn primary" href="#/cashentry/income">${t('moneyIn')}</a><a class="btn primary" href="#/cashentry/expense">${t('moneyOut')}</a></div>
-      <a class="btn block" href="#/cashentry/transfer">${t('moveMoney')}</a>` : ''}
-    ${isStaff() ? `<a class="btn block" href="#/monthcheck">${t('monthCheckTitle')}</a>` : ''}
+` : ''}
+    ${menu('options', t('moreOptions'), canRecord() || isStaff() ? links([...(canRecord() ? [['cashentry/transfer', 'moveMoney']] : []), ...(isStaff() ? [['monthcheck', 'monthCheckTitle']] : [])]) : '')}
     <h2>${t('entriesThisMonth', { n: rows.length })}</h2>
     <ul class="list">${rows.length ? rows.map(e => entryRow(e, `<small class="muted">${esc(placeText(e))}${e.bankRef ? ' · ' + t('refShort') + ' ' + esc(e.bankRef) : ''}</small>`)).join('') : `<li class="empty">${t('noEntries')}</li>`}</ul>`;
 }
@@ -2021,7 +2067,7 @@ async function monthCheck() {
     <div id="mc-diff"></div>
     ${field(t('noteOptional'), `<input id="mc-note" maxlength="200">`)}
     <button class="btn primary big block" id="mc-save">${t('saveCheck')}</button></section>
-    <section class="card"><h2>${t('pastChecks')}</h2><ul class="list" id="mc-list"><li class="empty">${t('loading')}</li></ul></section>`);
+    ${fold('past', t('pastChecks'), `<ul class="list" id="mc-list"><li class="empty">${t('loading')}</li></ul>`)}`);
   const read = () => ({ c: F.parseMoney($('#mc-cash').value, st.decimals), b: F.parseMoney($('#mc-bank').value, st.decimals) });
   const diffText = (d, where) => d === 0 ? `<p class="ok">${t('diffNone', { where })}</p>`
     : `<p class="warn">${t(d > 0 ? 'diffMore' : 'diffLess', { where, amount: F.money(Math.abs(d)) })}</p>`;
@@ -2076,9 +2122,9 @@ function reports() {
     <div id="r-custom" hidden><div class="btnrow">${field(t('fromDate'), `<input id="r-from" type="date" value="${presets.thisMonth[0]}">`)}${field(t('toDate'), `<input id="r-to" type="date" value="${today}">`)}</div></div>
     <button class="btn primary big block" id="r-go">${t('showReport')}</button></section>
     <div id="rep"></div>
-    <section class="card noprint"><h2>${t('memberStatement')}</h2>
+    ${fold('statement', t('memberStatement'), `
       ${field(t('memberLabel'), `<select id="r-m">${members.map(r => opt(r.id, `${r.name} (${F.memberNo(r.id)})`, '')).join('')}</select>`)}
-      <div class="btnrow"><button class="btn" id="r-mview">${t('openPassbook')}</button><button class="btn" id="r-mcsv">${t('downloadCsv')}</button></div></section>`);
+      <div class="btnrow"><button class="btn" id="r-mview">${t('openPassbook')}</button><button class="btn" id="r-mcsv">${t('downloadCsv')}</button></div>`, { cls: 'noprint' })}`);
   $('#r-p').onchange = () => { $('#r-custom').hidden = $('#r-p').value !== 'custom'; };
   $('#r-go').onclick = () => {
     const k = $('#r-p').value;
@@ -2130,8 +2176,9 @@ async function buildReport(from, to) {
   el.innerHTML = `<section class="card report">
     <div class="rhead"><h1>${esc(st.name)}</h1><p><strong>${t('reportTitle')}</strong> · ${periodText}</p>
     <p class="muted">${t('allAmountsIn', { cur: esc(st.currency), sym: esc(st.currencySymbol) })} · ${t('printedOn', { date: F.fmtDateTime(new Date()) })}</p></div>
-    <div class="btnrow noprint"><button class="btn" id="r-print">${t('print')}</button><button class="btn" id="r-csv1">${t('csvEntries')}</button>
-      <button class="btn" id="r-csv2">${t('csvBalances')}</button><button class="btn" id="r-csv3">${t('csvMonthly')}</button></div>
+    <div class="btnrow noprint"><button class="btn" id="r-print">${t('print')}</button></div>
+    ${menu('files', t('downloadCsv'), `<button class="btn block" id="r-csv1">${t('csvEntries')}</button>
+      <button class="btn block" id="r-csv2">${t('csvBalances')}</button><button class="btn block" id="r-csv3">${t('csvMonthly')}</button>`)}
 
     <h2>${t('repIncomeExp')}</h2><table class="rtable"><tbody>
       <tr class="sub"><td colspan="2">${t('repIncome')}</td></tr>
@@ -2222,13 +2269,10 @@ function reminders() {
   const nd = nextDueDate(st, today);
   view(`<h1>${t('navReminders')}</h1>
     <section class="card"><p><strong>${t('nextContribution', { date: F.fmtYMD(nd), amount: F.money(st.contributionAmount) })}</strong></p></section>
-    <h2>${t('overdueList')} (${overdue.length})</h2>
-    <ul class="list">${overdue.length ? overdue.map(r => loanRow(r, `<span class="out">${F.money(r.st.dueNow)}</span>`, t('overdueSince', { date: F.fmtYMD(r.st.next ? r.st.next.date : '') }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>
-    <h2>${t('dueSoon')} (${soon.length})</h2>
-    <ul class="list">${soon.length ? soon.map(r => loanRow(r, F.money(r.st.next.remaining), t('dueOn', { date: F.fmtYMD(r.st.next.date) }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>
-    <h2>${t('owingList')} (${owing.length})</h2>
-    <ul class="list">${owing.length ? owing.slice(0, 30).map(r => `<li><a href="#/member/${r.id}" class="erow"><span class="grow"><span>${esc(r.name)}</span><small>${t('periodsDue', { n: r.n })}</small></span><b class="amt out">${F.money(r.owe)}</b></a></li>`).join('')
-      + (owing.length > 30 ? `<li><a href="#/owing"><span>${t('seeAll')}</span></a></li>` : '') : `<li class="empty">${t('nobodyOwes')}</li>`}</ul>`);
+    ${fold('overdue', `${t('overdueList')} (${overdue.length})`, `<ul class="list">${overdue.length ? overdue.map(r => loanRow(r, `<span class="out">${F.money(r.st.dueNow)}</span>`, t('overdueSince', { date: F.fmtYMD(r.st.next ? r.st.next.date : '') }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>`, { cls: 'flush', open: overdue.length > 0 })}
+    ${fold('soon', `${t('dueSoon')} (${soon.length})`, `<ul class="list">${soon.length ? soon.map(r => loanRow(r, F.money(r.st.next.remaining), t('dueOn', { date: F.fmtYMD(r.st.next.date) }))).join('') : `<li class="empty">${t('noneNow')}</li>`}</ul>`, { cls: 'flush', open: soon.length > 0 })}
+    ${fold('owing', `${t('owingList')} (${owing.length})`, `<ul class="list">${owing.length ? owing.slice(0, 30).map(r => `<li><a href="#/member/${r.id}" class="erow"><span class="grow"><span>${esc(r.name)}</span><small>${t('periodsDue', { n: r.n })}</small></span><b class="amt out">${F.money(r.owe)}</b></a></li>`).join('')
+      + (owing.length > 30 ? `<li><a href="#/owing"><span>${t('seeAll')}</span></a></li>` : '') : `<li class="empty">${t('nobodyOwes')}</li>`}</ul>`, { cls: 'flush', open: owing.length > 0 && !overdue.length && !soon.length })}`);
 }
 async function myReminders() {
   const n0 = S.nav;
@@ -2463,12 +2507,12 @@ async function yearEnd() {
         <tr class="tot"><td>${sum.surplus >= 0 ? t('repSurplus') : t('repDeficit')}</td><td>${F.money(Math.abs(sum.surplus))}</td></tr>
         <tr><td>${t('dividendsShared')}</td><td>${F.money(sum.dividends)}</td></tr></tbody></table></section>
 
-    <section class="card"><h2>${t('dividendsTitle')}</h2><p class="muted">${t('dividendsIntro')}</p>
+    ${fold('div', t('dividendsTitle'), `<p class="muted">${t('dividendsIntro')}</p>
       ${sum.dividends ? `<p class="ok">${t('dividendsDone', { amount: F.money(sum.dividends) })}</p>` : holders.length ? `
       ${field(t('dividendPool', { cur: esc(st.currency) }), `<input id="dv-pool" inputmode="decimal" value="${sum.surplus > 0 ? F.inputMoney(sum.surplus, st.decimals) : ''}">`, t('dividendPoolHint'))}
-      <button class="btn block" id="dv-prev">${t('previewDividends')}</button><div id="dv-out"></div>` : `<p class="muted">${t('noSavers')}</p>`}</section>
+      <button class="btn block" id="dv-prev">${t('previewDividends')}</button><div id="dv-out"></div>` : `<p class="muted">${t('noSavers')}</p>`}`, { group: 'ye' })}
 
-    <section class="card"><h2>${t('closeYearTitle', { label })}</h2><p>${t('closeYearIntro', { next: nextLabel })}</p>
+    ${fold('close', t('closeYearTitle', { label }), `<p>${t('closeYearIntro', { next: nextLabel })}</p>
       <label class="chk"><input type="checkbox" id="cy-cur"${loansBusy ? ' disabled' : ''}> ${t('changeCurrency')}</label>
       ${loansBusy ? `<p class="muted small">${t('currencyNeedsNoLoans')}</p>` : ''}
       <div id="cy-curbox" hidden>
@@ -2478,11 +2522,10 @@ async function yearEnd() {
         ${field(t('conversionRate', { old: esc(st.currency) }), `<input id="cy-rate" inputmode="decimal">`, t('conversionHint'))}
       </div>
       ${field(t('typeToConfirm', { label }), `<input id="cy-confirm" autocomplete="off">`)}
-      <button class="btn primary big block" id="cy-go"${pend.size ? ' disabled' : ''}>${t('closeYearBtn', { label, next: nextLabel })}</button></section>
+      <button class="btn primary big block" id="cy-go"${pend.size ? ' disabled' : ''}>${t('closeYearBtn', { label, next: nextLabel })}</button>`, { group: 'ye' })}
 
-    <section class="card"><h2>${t('closedYears')}</h2>
-      ${past.size ? `<ul class="list">${past.docs.map(d => d.data()).sort((a, b) => b.year - a.year).map(y => `<li><a href="#/year/${y.year}"><span>${esc(y.label)}</span><small>${t('closedByOn', { name: esc(y.closedByName || ''), date: y.closedAt ? F.fmtDateTime(y.closedAt.toDate()) : '' })}</small></a></li>`).join('')}</ul>`
-        : `<p class="muted">${t('noClosedYears')}</p>`}</section>`);
+    ${fold('past', t('closedYears'), `${past.size ? `<ul class="list">${past.docs.map(d => d.data()).sort((a, b) => b.year - a.year).map(y => `<li><a href="#/year/${y.year}"><span>${esc(y.label)}</span><small>${t('closedByOn', { name: esc(y.closedByName || ''), date: y.closedAt ? F.fmtDateTime(y.closedAt.toDate()) : '' })}</small></a></li>`).join('')}</ul>`
+        : `<p class="muted">${t('noClosedYears')}</p>`}`, { group: 'ye' })}`);
 
   if ($('#dv-prev')) $('#dv-prev').onclick = () => {
     const pool = F.parseMoney($('#dv-pool').value, st.decimals);
@@ -2658,7 +2701,7 @@ function backupScreen() {
     ${field(t('passphrase'), `<input id="bk-p1" type="password" autocomplete="new-password">`, t('passphraseHint'))}
     ${field(t('passphraseAgain'), `<input id="bk-p2" type="password" autocomplete="new-password">`)}
     <button class="btn primary big block" id="bk-go">${t('makeBackup')}</button><div id="bk-out"></div></section>
-    <section class="card"><h2>${t('restoreTitle')}</h2><p class="muted">${t('restoreWhere')}</p></section>`);
+    ${fold('restore', t('restoreTitle'), `<p>${t('restoreWhere')}</p>`)}`);
   $('#bk-go').onclick = async () => {
     const p1 = $('#bk-p1').value, p2 = $('#bk-p2').value;
     if (p1.length < 8) return showErrs([t('errPassShort')]);

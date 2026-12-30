@@ -710,5 +710,17 @@ export const L = {
   deleteStopped: 'Ufutaji umesimama: {reason} Fungua kikundi kwenye orodha ili kumaliza.',
   deleteMe: 'Futa akaunti yangu ya ThriftBox',
   confirmDeleteMe: 'Uondoke kwenye vikundi vyako vyote na ufute akaunti yako ya ThriftBox? Kumbukumbu ambazo kikundi kinazo kukuhusu zinabaki na kikundi hicho.',
-  deleteMeAdmin: 'Wewe ni Admin wa {name}. Mkabidhi mtu mwingine jukumu la Admin au ufute kikundi hicho kwanza.'
+  deleteMeAdmin: 'Wewe ni Admin wa {name}. Mkabidhi mtu mwingine jukumu la Admin au ufute kikundi hicho kwanza.',
+  grpPeople: 'Watu',
+  grpMoney: 'Pesa na ripoti',
+  langHelp: 'Lugha na msaada',
+  myAccount: 'Akaunti yangu',
+  moreFigures: 'Takwimu zaidi',
+  otherEntry: 'Muamala mwingine',
+  moreOptions: 'Chaguo zaidi',
+  memberDetails: 'Taarifa za mwanachama',
+  moreDetails: 'Maelezo zaidi',
+  loanDetails: 'Taarifa za mkopo',
+  howTo: 'Jinsi ya kufanya',
+  setupTap: 'Gusa kichwa ili kubadilisha kilichomo. Unaweza pia kufanya hivyo baadaye.'
 };

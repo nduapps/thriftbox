@@ -710,5 +710,17 @@ export const L = {
   deleteStopped: 'Gogewa ta tsaya: {reason} Buɗe ƙungiyar daga jerin domin gamawa.',
   deleteMe: 'Goge asusuna na ThriftBox',
   confirmDeleteMe: 'Ka bar duk ƙungiyoyinka ka goge asusunka na ThriftBox? Bayanan da ƙungiya take da su game da kai suna nan a wurinta.',
-  deleteMeAdmin: 'Kai Admin ne na {name}. Fara miƙa matsayin Admin ga wani ko goge ƙungiyar.'
+  deleteMeAdmin: 'Kai Admin ne na {name}. Fara miƙa matsayin Admin ga wani ko goge ƙungiyar.',
+  grpPeople: 'Mutane',
+  grpMoney: 'Kuɗi da rahotanni',
+  langHelp: 'Harshe da taimako',
+  myAccount: 'Asusuna',
+  moreFigures: 'Ƙarin alkaluma',
+  otherEntry: 'Wata shigarwa',
+  moreOptions: 'Ƙarin zaɓuɓɓuka',
+  memberDetails: 'Bayanan memba',
+  moreDetails: 'Ƙarin bayani',
+  loanDetails: 'Bayanan rance',
+  howTo: 'Yadda ake yi',
+  setupTap: 'Taɓa take don canja abin da ke cikinsa. Za ka iya yin haka daga baya ma.'
 };
