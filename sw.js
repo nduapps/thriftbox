@@ -1,33 +1,48 @@
-// Drug Track service worker – keeps the app working offline. Change VERSION in every update.
-const VERSION = '0.10.0';
-const CACHE = 'drugtrack-' + VERSION;
-// Needed to open the app.
-const CORE = ['./', './index.html', './app-0100.js', './chunk-SQE76S5B.js', './styles.css', './config.js', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
-// Languages and the barcode scanner. If one fails to download, the app still installs.
-const EXTRA = ['./chunk-ISR5BKIN.js', './chunk-PGXSXAE6.js', './chunk-HSSXJYB3.js', './chunk-S2MSMLQL.js', './chunk-PI4XUR5Y.js', './chunk-QDDZ7NOU.js', './chunk-scan090.js'];
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then(async (c) => {
-    await c.addAll(CORE.map((u) => new Request(u, { cache: 'reload' })));
-    await Promise.allSettled(EXTRA.map((u) => c.add(u)));
-  }).then(() => self.skipWaiting()));
+// ThriftBox service worker: keeps the app itself on the phone so it opens without internet.
+// When you upload a new version, change the number below so phones pick up the new files.
+const VERSION = 'thriftbox-v6.2.0';
+const SHELL = [
+  './', './index.html', './css/app.css', './manifest.webmanifest',
+  './js/start.js', './js/i18n.js', './js/app.js', './js/format.js', './js/lang-en-GB.js', './js/countries.js', './js/firebase-config.js',
+  './js/lang/es.js', './js/lang/fr.js', './js/lang/ha.js', './js/lang/pt.js', './js/lang/sw.js',
+  './icons/icon-192.png', './icons/icon-512.png'
+];
+const FIREBASE = 'https://www.gstatic.com/firebasejs/';
+
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
-self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('drugtrack-') && k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+
+self.addEventListener('activate', e => {
+  e.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
+    .then(() => self.clients.claim()));
 });
-const put = (key, res) => { if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(key, copy)); } return res; };
-self.addEventListener('fetch', (e) => {
-  const req = e.request, url = new URL(req.url), scope = new URL(self.registration.scope).pathname;
-  if (req.method !== 'GET' || url.origin !== location.origin) return;
-  const page = req.mode === 'navigate';
-  const isApp = url.pathname === scope || url.pathname === scope + 'index.html';
-  if (page || url.pathname.endsWith('/config.js')) {
-    // Latest version first (3 seconds at most on a slow connection), saved copy otherwise.
-    // Only the app itself is saved as the app, never the public pages.
-    const key = page ? (isApp ? './index.html' : url.pathname) : './config.js';
-    const net = fetch(req).then((r) => put(key, r));
-    e.respondWith(Promise.race([net, new Promise((_, no) => setTimeout(no, 3000))])
-      .catch(() => caches.match(key).then((r) => r || net)));
+
+self.addEventListener('fetch', e => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  // Firebase library files never change for a given version number: keep them for good.
+  if (req.url.startsWith(FIREBASE)) {
+    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(res => {
+      if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
+      return res;
+    })));
     return;
   }
-  e.respondWith(caches.match(req).then((r) => r || fetch(req).then((res) => put(req, res))));
+
+  // Only handle this app's own files. Database traffic is left to Firebase.
+  if (url.origin !== self.location.origin) return;
+
+  // The information pages (get, privacy, terms and delete-data) come from the internet, not the app.
+  const root = new URL('./', self.location).pathname;
+  if (req.mode === 'navigate' && url.pathname !== root && url.pathname !== root + 'index.html') return;
+
+  if (req.mode === 'navigate') {
+    e.respondWith(caches.match('./index.html').then(hit => hit || fetch(req)));
+    return;
+  }
+  e.respondWith(caches.match(req, { ignoreSearch: true }).then(hit => hit || fetch(req)));
 });
