@@ -749,4 +749,22 @@ export const L = {
   loanDetails: 'Loan details',
   howTo: 'How to do this',
   setupTap: 'Tap a heading to change what is in it. You can also do this later.',
+
+  // Check totals
+  navCheckTotals: 'Check totals',
+  ckIntro: 'This adds up every receipt and compares the result with the saved totals. It needs internet. Once a month is enough, or when a total looks wrong.',
+  ckGo: 'Check now',
+  ckBusy: 'Checking the receipts…',
+  ckOk: 'Everything matches. Receipts checked: {n}.',
+  ckBad: 'These figures do not match the receipts:',
+  ckSaved: 'Saved',
+  ckReceipts: 'From receipts',
+  ckLists: 'The list of members or loans does not match the records.',
+  ckFix: 'Correct from the receipts',
+  ckConfirm: 'Replace the saved totals with the figures from the receipts? This is written in the activity log.',
+  ckFixed: 'Corrected.',
+  ckChanged: 'A new entry arrived during the check. Please check again.',
+  ckNoBase: 'The currency was changed in an earlier year, so this check is not possible.',
+  ckWait: 'Some entries on this phone are still being sent. Try again when it says Synced.',
+  act_totalsFixed: 'Totals corrected from receipts',
 };

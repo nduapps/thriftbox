@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// ThriftBox security rules, version 6.0 (many societies, each locked away from the others).
+// ThriftBox security rules, version 6.3 (many societies, each locked away from the others).
 // These rules are what really protect the data: the app screens only hide buttons.
 //
 //   config/app                 switches set by Ndu Apps in the Firebase console
@@ -75,13 +75,19 @@ service cloud.firestore {
     allow update: if isAdmin()
       && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
       && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100;
-    allow delete: if isDeleter();
+    // The last step of deleting a society leaves only this mark, so the code can never be used again.
+    allow update: if isDeleter() && request.resource.data == {'gone': true};
+    allow delete: if false;
 
     // Deleting a whole society: only its Admin, only after marking it for deletion.
+    // Once marked it cannot be unmarked, so a deletion can only be finished.
     function isDeleter() { return isAdmin() && get(settingsPath()).data.get('deleting', false) == true; }
-    match /{rest=**} {
-      allow read, delete: if isDeleter();
+    match /{part}/{rest=**} {
+      allow read: if isDeleter();
+      allow delete: if isDeleter() && part != 'society';
     }
+    function goneAfter() { return getAfter(rootPath()).data.get('gone', false) == true; }
+    function notDeleting() { return resource.data.get('deleting', false) != true; }
 
     // Free limit on active members. It works only after Ndu Apps switches premium on.
     function canGrow() {
@@ -166,7 +172,7 @@ service cloud.firestore {
         && request.resource.data.get('restoring', false) == true
         && request.resource.data.restoreBy == myEmail()
         && myEmail() in request.resource.data.adminEmails;
-      allow update: if isAdmin()
+      allow update: if isAdmin() && notDeleting()
         && request.resource.data.get('restoring', false) == false
         && request.resource.data.version == resource.data.version + 1
         && unchanged(['firstAdminEmail', 'createdAt'])
@@ -182,10 +188,10 @@ service cloud.firestore {
         && adminsOk()
         && logged();
       // The first money entry locks the currency for the year.
-      allow update: if canRecord()
+      allow update: if canRecord() && notDeleting()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currencyLocked'])
         && request.resource.data.currencyLocked == true;
-      allow delete: if false;
+      allow delete: if isDeleter() && goneAfter();
     }
 
     // ---------- who has access (keyed by Google email) ----------
@@ -303,11 +309,20 @@ service cloud.firestore {
       // Members can read names too, so they can choose a guarantor.
       allow read: if hasAccess();
       allow create: if isFirstSetup() && request.resource.data.m == {};
-      allow update: if canRecord() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['m']);
+      // Names are never taken off the list. Only the Admin can change several at once (import, year-end, Check totals).
+      allow update: if canRecord() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['m'])
+        && request.resource.data.m.keys().hasAll(resource.data.m.keys())
+        && (isAdmin() || request.resource.data.m.diff(resource.data.m).affectedKeys().size() <= 1);
       allow delete: if false;
     }
 
     // ---------- money entries (receipts): never deleted ----------
+    // Not later than today anywhere in the world (the furthest time zone is 14 hours ahead).
+    function notFuture(x) {
+      let n = request.time + duration.value(14, 'h');
+      return int(x[0:4]) * 10000 + int(x[5:7]) * 100 + int(x[8:10]) <= n.year() * 10000 + n.month() * 100 + n.day();
+    }
+    function memberThere(id) { return id is string && existsAfter(memberPath(id)); }
     function validEntry(no) {
       let d = request.resource.data;
       return d.keys().hasOnly(['receiptNo', 'type', 'category', 'origType', 'memberId', 'memberName', 'amount', 'account', 'bankRef',
@@ -318,7 +333,7 @@ service cloud.firestore {
         && (d.category == null || (d.category is string && d.category.size() <= 60))
         && d.amount is int && d.amount > 0
         && d.account in ['cash', 'bank', 'none']
-        && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && d.date is string && d.date.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$') && notFuture(d.date)
         && d.year == getAfter(settingsPath()).data.currentYear
         && d.createdBy == myEmail() && d.createdAt == request.time
         && getAfter(settingsPath()).data.currencyLocked == true;
@@ -333,13 +348,14 @@ service cloud.firestore {
         && d.get('loanId', null) == o.get('loanId', null)
         && o.get('reversedBy', null) == null
         && d.origType == o.type && d.amount == o.amount
-        && d.memberId == o.memberId && d.account == o.account;
+        && d.memberId == o.memberId && d.account == o.account
+        && d.get('category', null) == o.get('category', null) && d.get('interest', null) == o.get('interest', null);
     }
     function entryCreateOk(no) {
       let d = request.resource.data;
       return (d.type in ['contribution', 'payment'] && canRecord() && d.status == 'approved'
-                && d.memberId is string && d.account != 'none' && moneyTied(no))
-        || (d.type == 'withdrawal' && canRecord() && d.status == 'pending' && d.memberId is string && d.account != 'none')
+                && memberThere(d.memberId) && d.account != 'none' && moneyTied(no))
+        || (d.type == 'withdrawal' && canRecord() && d.status == 'pending' && memberThere(d.memberId) && d.account != 'none')
         || (d.type == 'reversal' && canRecord() && d.status == 'pending' && reversalOk())
         || (d.type in ['opening', 'openingCash'] && isAdmin() && d.status == 'approved')
         || (d.type == 'disbursement' && canRecord() && d.status == 'approved' && moneyTied(no) && loanTied(no)
@@ -404,11 +420,86 @@ service cloud.firestore {
         && getAfter(entryPath(e)).data.status == 'approved'
         && (!exists(entryPath(e)) || get(entryPath(e)).data.status == 'pending');
     }
+    function oldMoney() { return resource == null ? {'t': {}, 'b': {}, 'rm': {}} : resource.data; }
+    function part(d, k) { return d.get(k, {}); }
+    // The total k changes by exactly x.
+    function tot(k, x) { return request.resource.data.t.get(k, 0) == oldMoney().get(['t', k], 0) + x; }
+    // The balance k of member id changes by exactly x.
+    function bal(id, k, x) { return request.resource.data.get(['b', id, k], 0) == oldMoney().get(['b', id, k], 0) + x; }
+    function totKeys(ks) { return request.resource.data.t.diff(part(oldMoney(), 't')).affectedKeys().hasOnly(ks); }
+    function balKeys(id, ks) {
+      return part(request.resource.data, 'b').diff(part(oldMoney(), 'b')).affectedKeys().hasOnly([id])
+        && request.resource.data.get(['b', id], {}).diff(oldMoney().get(['b', id], {})).affectedKeys().hasOnly(ks);
+    }
+    function balSame() { return part(request.resource.data, 'b') == part(oldMoney(), 'b'); }
+    function rmSame() { return part(request.resource.data, 'rm') == part(oldMoney(), 'rm'); }
+    function rmMoves(m, x) {
+      return part(request.resource.data, 'rm').diff(part(oldMoney(), 'rm')).affectedKeys().hasOnly([m])
+        && request.resource.data.get(['rm', m], 0) == oldMoney().get(['rm', m], 0) + x;
+    }
+    // Cash or bank moves by x; an entry with no account moves neither.
+    function acct(e, x) { return e.account == 'none' || tot(e.account, x); }
+    function memberSaves(e, ty, a) {
+      let k = e.category == 'shares' ? 'shares' : 'savings';
+      let bk = e.category == 'shares' ? 'sh' : 's';
+      let paid = ty == 'contribution' && k == 'savings';
+      return totKeys([k, e.account]) && tot(k, a) && acct(e, a) && rmSame()
+        && balKeys(e.memberId, [bk, 'c', 'l']) && bal(e.memberId, bk, a) && bal(e.memberId, 'c', paid ? a : 0);
+    }
+    function loanMoves(e, ty, a) {
+      return balKeys(e.memberId, ['lo'])
+        && (ty == 'disbursement'
+            ? (totKeys(['loansOut', 'interest', e.account]) && rmSame() && tot('loansOut', a) && bal(e.memberId, 'lo', a)
+                && tot('interest', a > 0 ? e.interest : -e.interest)
+                && acct(e, a > 0 ? e.interest - e.amount : e.amount - e.interest))
+            : (tot('loansOut', -a) && bal(e.memberId, 'lo', -a)
+                && (ty == 'repayment'
+                    ? (totKeys(['loansOut', 'repaid', e.account]) && tot('repaid', a) && acct(e, a)
+                        && rmMoves((e.type == 'reversal' ? get(entryPath(e.reverses)).data.date : e.date)[0:7], a))
+                    : (totKeys(['loansOut', 'writtenOff']) && tot('writtenOff', a) && rmSame()))));
+    }
+    function cashMoves(e, ty, a) {
+      return balSame() && rmSame()
+        && (ty == 'transfer'
+            ? (totKeys(['cash', 'bank']) && tot(e.account, -a) && tot(e.account == 'cash' ? 'bank' : 'cash', a))
+            : (totKeys([ty, e.account]) && (ty == 'openingCash' ? !('openingCash' in request.resource.data.t) : tot(ty, a)) && acct(e, ty == 'expense' ? -a : a)));
+    }
+    // One receipt changes the totals by its own amount, and nothing else.
+    function ownAmount() {
+      let e = getAfter(entryPath(request.resource.data.lastEntry)).data;
+      let rev = e.type == 'reversal';
+      let ty = rev ? e.origType : e.type;
+      let a = rev ? -e.amount : e.amount;
+      return ty in ['contribution', 'opening'] ? memberSaves(e, ty, a)
+        : ty in ['disbursement', 'repayment', 'writeoff'] ? loanMoves(e, ty, a)
+        : ty in ['income', 'expense', 'transfer', 'openingCash'] ? cashMoves(e, ty, a)
+        : ty == 'payment' ? (totKeys(['fees', e.account]) && tot('fees', a) && acct(e, a) && rmSame()
+                             && balKeys(e.memberId, ['f']) && bal(e.memberId, 'f', a))
+        : ty == 'withdrawal' ? (totKeys(['savings', 'withdrawals', e.account]) && tot('savings', -a) && tot('withdrawals', a) && acct(e, -a) && rmSame()
+                                && balKeys(e.memberId, ['s']) && bal(e.memberId, 's', -a))
+        : false;
+    }
+    // The Admin saves many opening balances or dividends in one step. Check totals finds any difference.
+    function manyAtOnce() {
+      return isAdmin() && getAfter(entryPath(request.resource.data.lastEntry)).data.type in ['opening', 'openingCash', 'dividend']
+        && totKeys(['savings', 'shares', 'dividends', 'cash', 'bank']) && rmSame()
+        && part(request.resource.data, 'b').keys().hasAll(part(oldMoney(), 'b').keys());
+    }
+    function moneyKeys() { return request.resource.data.keys().hasOnly(['t', 'b', 'rm', 'lastEntry', 'fixId']); }
     match /summary/money {
       allow read: if canReadAll();
-      allow create, update: if (canRecord() || isApprover()) && moneyChangeOk();
+      allow create, update: if (canRecord() || isApprover()) && moneyKeys() && moneyChangeOk()
+        && request.resource.data.get('fixId', '') == oldMoney().get('fixId', '')
+        && (manyAtOnce() || ownAmount());
+      // Check totals: the Admin puts the totals back to what the receipts say, always with a line in the activity log.
+      allow create, update: if isAdmin() && moneyKeys() && request.resource.data.fixId is string
+        && request.resource.data.lastEntry == oldMoney().get('lastEntry', '')
+        && !exists(logPath(request.resource.data.fixId))
+        && getAfter(logPath(request.resource.data.fixId)).data.by == myEmail()
+        && getAfter(logPath(request.resource.data.fixId)).data.action == 'totalsFixed';
       // converting totals to a new currency when the year is closed
-      allow update: if isAdmin() && closingYear();
+      allow update: if isAdmin() && closingYear() && moneyKeys()
+        && part(request.resource.data, 'b').keys().hasAll(part(oldMoney(), 'b').keys());
       allow delete: if false;
     }
 
@@ -425,7 +516,7 @@ service cloud.firestore {
                                'instalment', 'guarantorId', 'guarantorName', 'guarantorConsent', 'purpose', 'status', 'repaid',
                                'appliedBy', 'appliedByName', 'appliedAt', 'version'])
         && d.loanId == id && id.matches('^L[A-Z0-9]{4}[0-9]{5,}$')
-        && d.memberId is string
+        && memberThere(d.memberId)
         && d.principal is int && d.principal > 0
         && d.term is int && d.term >= 1 && d.term <= 260
         && d.rateBp == s.interestBp && d.ratePeriod == s.ratePeriod && d.termUnit == s.termUnit
@@ -514,9 +605,13 @@ service cloud.firestore {
             ? request.resource.data.l.keys().hasOnly([lid])
             : request.resource.data.l.diff(resource.data.get('l', {})).affectedKeys().hasOnly([lid]));
     }
+    function oldLoans() { return resource == null ? {} : resource.data.get('l', {}); }
     match /summary/loanIndex {
       allow read: if canReadAll();
-      allow create, update: if (canRecord() || isApprover()) && request.resource.data.keys().hasOnly(['l']);
+      // Loans are never taken off the list, and change one at a time except by the Admin (Check totals).
+      allow create, update: if (canRecord() || isApprover()) && request.resource.data.keys().hasOnly(['l'])
+        && request.resource.data.l.keys().hasAll(oldLoans().keys())
+        && (isAdmin() || request.resource.data.l.diff(oldLoans()).affectedKeys().size() <= 1);
       allow create, update: if hasAccess() && myAccess().memberId != null && memberLoanIdxOk();
       allow delete: if false;
     }
@@ -534,7 +629,7 @@ service cloud.firestore {
       allow read: if hasAccess();
       allow create: if isStaff() && request.resource.data.version == 1 && notesOk() && logged();
       allow update: if isStaff() && request.resource.data.version == resource.data.version + 1 && notesOk() && logged();
-      allow delete: if false;
+      allow delete: if isDeleter();
     }
     function notesOk() {
       return request.resource.data.keys().hasOnly(['text', 'version', 'updatedBy', 'updatedByName', 'updatedAt', 'logId'])

@@ -719,5 +719,21 @@ export const L = {
   moreDetails: 'Mais dados',
   loanDetails: 'Dados do empréstimo',
   howTo: 'Como fazer',
-  setupTap: 'Toque num título para alterar o que contém. Também pode fazê-lo mais tarde.'
+  setupTap: 'Toque num título para alterar o que contém. Também pode fazê-lo mais tarde.',
+  navCheckTotals: 'Verificar totais',
+  ckIntro: 'Soma todos os recibos e compara o resultado com os totais guardados. Precisa de internet. Uma vez por mês é suficiente, ou quando um total parecer errado.',
+  ckGo: 'Verificar agora',
+  ckBusy: 'A verificar os recibos…',
+  ckOk: 'Tudo coincide. Recibos verificados: {n}.',
+  ckBad: 'Estes valores não coincidem com os recibos:',
+  ckSaved: 'Guardado',
+  ckReceipts: 'Pelos recibos',
+  ckLists: 'A lista de membros ou de empréstimos não coincide com os registos.',
+  ckFix: 'Corrigir pelos recibos',
+  ckConfirm: 'Substituir os totais guardados pelos valores dos recibos? Fica escrito no registo de atividade.',
+  ckFixed: 'Corrigido.',
+  ckChanged: 'Chegou um novo movimento durante a verificação. Verifique outra vez.',
+  ckNoBase: 'A moeda foi alterada num ano anterior, por isso esta verificação não é possível.',
+  ckWait: 'Alguns movimentos deste telefone ainda estão a ser enviados. Tente de novo quando mostrar "Em dia".',
+  act_totalsFixed: 'Totais corrigidos pelos recibos'
 };

@@ -722,5 +722,21 @@ export const L = {
   moreDetails: 'Ƙarin bayani',
   loanDetails: 'Bayanan rance',
   howTo: 'Yadda ake yi',
-  setupTap: 'Taɓa take don canja abin da ke cikinsa. Za ka iya yin haka daga baya ma.'
+  setupTap: 'Taɓa take don canja abin da ke cikinsa. Za ka iya yin haka daga baya ma.',
+  navCheckTotals: 'Duba jimilla',
+  ckIntro: 'Yana tara dukkan rasit ya kwatanta sakamakon da jimillar da aka ajiye. Yana buƙatar intanet. Sau ɗaya a wata ya isa, ko idan wata jimilla ta yi kama da ba daidai ba.',
+  ckGo: 'Duba yanzu',
+  ckBusy: 'Ana duba rasit…',
+  ckOk: 'Komai ya yi daidai. Rasit da aka duba: {n}.',
+  ckBad: 'Waɗannan alkaluma ba su dace da rasit ba:',
+  ckSaved: 'An ajiye',
+  ckReceipts: 'Daga rasit',
+  ckLists: 'Jerin mambobi ko na rance bai dace da bayanan ba.',
+  ckFix: 'Gyara daga rasit',
+  ckConfirm: 'A maye gurbin jimillar da aka ajiye da alkaluman rasit? Za a rubuta wannan a tarihin ayyuka.',
+  ckFixed: 'An gyara.',
+  ckChanged: 'Sabuwar shigarwa ta zo yayin dubawa. Sake dubawa.',
+  ckNoBase: 'An canja kuɗi a wata shekara da ta gabata, don haka ba za a iya wannan dubawa ba.',
+  ckWait: 'Ana ci gaba da aika wasu shigarwa daga wannan wayar. Sake gwadawa idan ya nuna "An aika duka".',
+  act_totalsFixed: 'An gyara jimilla daga rasit'
 };

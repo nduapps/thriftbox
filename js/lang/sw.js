@@ -722,5 +722,21 @@ export const L = {
   moreDetails: 'Maelezo zaidi',
   loanDetails: 'Taarifa za mkopo',
   howTo: 'Jinsi ya kufanya',
-  setupTap: 'Gusa kichwa ili kubadilisha kilichomo. Unaweza pia kufanya hivyo baadaye.'
+  setupTap: 'Gusa kichwa ili kubadilisha kilichomo. Unaweza pia kufanya hivyo baadaye.',
+  navCheckTotals: 'Kagua jumla',
+  ckIntro: 'Hujumlisha risiti zote na kulinganisha na jumla zilizohifadhiwa. Inahitaji intaneti. Mara moja kwa mwezi inatosha, au jumla ikionekana si sahihi.',
+  ckGo: 'Kagua sasa',
+  ckBusy: 'Inakagua risiti…',
+  ckOk: 'Kila kitu kinalingana. Risiti zilizokaguliwa: {n}.',
+  ckBad: 'Takwimu hizi hazilingani na risiti:',
+  ckSaved: 'Iliyohifadhiwa',
+  ckReceipts: 'Kutoka risiti',
+  ckLists: 'Orodha ya wanachama au ya mikopo hailingani na kumbukumbu.',
+  ckFix: 'Sahihisha kutoka risiti',
+  ckConfirm: 'Ubadilishe jumla zilizohifadhiwa kwa takwimu za risiti? Hili litaandikwa kwenye kumbukumbu ya shughuli.',
+  ckFixed: 'Imesahihishwa.',
+  ckChanged: 'Muamala mpya umeingia wakati wa ukaguzi. Tafadhali kagua tena.',
+  ckNoBase: 'Sarafu ilibadilishwa mwaka uliopita, kwa hiyo ukaguzi huu hauwezekani.',
+  ckWait: 'Baadhi ya miamala ya simu hii bado inatumwa. Jaribu tena itakapoonyesha "Imesasishwa".',
+  act_totalsFixed: 'Jumla zimesahihishwa kutoka risiti'
 };

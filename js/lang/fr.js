@@ -719,5 +719,21 @@ export const L = {
   moreDetails: 'Plus de détails',
   loanDetails: 'Détails du prêt',
   howTo: 'Comment faire',
-  setupTap: 'Touchez un titre pour modifier ce qu\'il contient. Vous pouvez aussi le faire plus tard.'
+  setupTap: 'Touchez un titre pour modifier ce qu\'il contient. Vous pouvez aussi le faire plus tard.',
+  navCheckTotals: 'Vérifier les totaux',
+  ckIntro: 'Additionne tous les reçus et compare le résultat aux totaux enregistrés. Il faut internet. Une fois par mois suffit, ou quand un total semble faux.',
+  ckGo: 'Vérifier maintenant',
+  ckBusy: 'Vérification des reçus…',
+  ckOk: 'Tout correspond. Reçus vérifiés : {n}.',
+  ckBad: 'Ces chiffres ne correspondent pas aux reçus :',
+  ckSaved: 'Enregistré',
+  ckReceipts: 'D\'après les reçus',
+  ckLists: 'La liste des membres ou des prêts ne correspond pas aux dossiers.',
+  ckFix: 'Corriger d\'après les reçus',
+  ckConfirm: 'Remplacer les totaux enregistrés par les chiffres des reçus ? Ce sera noté dans le journal d\'activité.',
+  ckFixed: 'Corrigé.',
+  ckChanged: 'Une nouvelle opération est arrivée pendant la vérification. Vérifiez à nouveau.',
+  ckNoBase: 'La monnaie a changé lors d\'une année précédente : cette vérification n\'est pas possible.',
+  ckWait: 'Des opérations de ce téléphone sont encore en cours d\'envoi. Réessayez quand il affiche « À jour ».',
+  act_totalsFixed: 'Totaux corrigés d\'après les reçus'
 };

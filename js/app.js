@@ -1,17 +1,17 @@
 // ThriftBox: one app for many societies. Every record of a society sits under societies/<code>.
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged, deleteUser, reauthenticateWithPopup } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import { initializeApp } from './firebase/firebase-app.js';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged, deleteUser, reauthenticateWithPopup } from './firebase/firebase-auth.js';
 import {
-  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, onSnapshot, getDoc, getDocs,
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, onSnapshot, getDoc, getDocs, getDocFromServer, getDocsFromServer,
   query, where, orderBy, limit, startAfter, runTransaction, writeBatch, setDoc, deleteDoc, serverTimestamp, waitForPendingWrites, increment, arrayUnion,
   terminate, clearIndexedDbPersistence, Timestamp
-} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+} from './firebase/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 import { L, LANGS, chosenLang, chooseLang } from './i18n.js';
 import { COUNTRIES, phoneCountry, FALLBACK_CURRENCIES, DATE_FORMATS } from './countries.js';
 import * as F from './format.js';
 
-const APP_VERSION = '6.2.0';
+const APP_VERSION = '6.3.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // ---------- small helpers ----------
@@ -333,9 +333,9 @@ function vanished(snap, known, name, use) {
 function watchMoney() {
   if (S.moneySub) return;
   S.moneySub = onSnapshot(D('summary', 'money'), snap => {
-    if (vanished(snap, S.money, 'money', d => { S.money = d || { t: {}, b: {} }; })) return;
+    if (vanished(snap, S.money, 'money', d => { S.money = { t: {}, b: {}, ...d }; })) return;
     const first = S.money == null;
-    S.money = snap.exists() ? snap.data() : { t: {}, b: {} };
+    S.money = { t: {}, b: {}, ...(snap.exists() ? snap.data() : {}) };
     if (['home', 'owing', 'loans', 'reminders'].includes(S.route) || (first && ['contribution', 'payment', 'withdrawal', 'repayment', 'monthcheck', 'cashbook', 'yearend'].includes(S.route))) route();
     else if (S.route === 'savings') savingsTotals();
   }, () => {});
@@ -352,7 +352,7 @@ const ROUTES = {
   loans, loan: loanView, apply: applyForm, repayment: id => id ? repayForm(id) : picker('repayment'),
   cashbook, cashentry: cashEntryForm, monthcheck: monthCheck, reports, reminders,
   invite: inviteScreen, leave: leaveScreen, deletesociety: deleteSocietyScreen,
-  notes: notesScreen, yearend: yearEnd, backup: backupScreen, conflicts, notsaved: notSaved, year: yearView
+  notes: notesScreen, yearend: yearEnd, backup: backupScreen, conflicts, notsaved: notSaved, year: yearView, checktotals: checkTotals
 };
 function route() {
   if (!S.access || !S.settings || S.restoring || S.settings.deleting || S.settings.restoring) return;
@@ -380,7 +380,7 @@ function showNav(r) {
     || (k === 'savings' && ['contribution', 'payment', 'withdrawal', 'receipt', 'approvals', 'owing'].includes(r))
     || (k === 'loans' && ['loan', 'apply', 'repayment'].includes(r))
     || (k === 'home' && ['cashbook', 'cashentry', 'monthcheck', 'reports', 'reminders', 'notes'].includes(r))
-    || (k === 'more' && ['yearend', 'backup', 'conflicts', 'notsaved', 'year', 'invite', 'leave', 'deletesociety'].includes(r));
+    || (k === 'more' && ['yearend', 'backup', 'checktotals', 'conflicts', 'notsaved', 'year', 'invite', 'leave', 'deletesociety'].includes(r));
   el.innerHTML = items.map(([k, l]) => `<a href="#/${k}" class="${on(k) ? 'on' : ''}">${ICON[k]}<span>${t(l)}</span></a>`).join('');
 }
 
@@ -432,7 +432,7 @@ async function showWaiting() {
   try {
     const root = await getDoc(doc(db, 'societies', sid));
     if (leftScreen(n0)) return;
-    if (!root.exists()) { toast(t('noSuchSociety')); return pickSociety(); }
+    if (!root.exists() || root.data().gone) { toast(t('noSuchSociety')); return pickSociety(); }
     name = root.data().name;
   } catch (e) { /* offline */ }
   try { const r = await getDoc(D('requests', S.email)); sent = r.exists() && !r.data().handled; } catch (e) { /* offline */ }
@@ -840,7 +840,7 @@ function more() {
   const money = [...(canReadAll() ? [['cashbook', 'navCashbook'], ['reports', 'navReports']] : []), ['reminders', 'navReminders'],
     ...(isApprover() ? [['approvals', 'navApprovals']] : []), ...(admin ? [['yearend', 'navYearEnd']] : [])];
   const society = [...(admin ? [['settings', 'navSettings']] : []), ['notes', 'navNotes'],
-    ...(admin ? [['backup', 'navBackup'], ['conflicts', 'navConflicts']] : []), ...(canSeeLog() ? [['log', 'navLog']] : [])];
+    ...(admin ? [['backup', 'navBackup'], ['checktotals', 'navCheckTotals'], ['conflicts', 'navConflicts']] : []), ...(canSeeLog() ? [['log', 'navLog']] : [])];
   const group = (k, title, items) => items.length ? fold(k, title, links(items), { group: 'more', cls: 'flush' }) : '';
   const one = { group: 'more' };
   view(`<section class="card"><div class="row-between"><div><strong>${esc(S.settings.name)}</strong><br><span class="muted">${t('yourRole', { role: t('role_' + role()) })}</span></div>
@@ -1062,7 +1062,9 @@ function addMoney(acc, e, sign) { // add an entry's effect into a plain {t,b} ob
   }
 }
 function writeMoney(w, acc, lastEntry, lastPaid) {
-  const data = { lastEntry, t: {}, b: {} };
+  const data = { lastEntry, t: {} };
+  // An empty b must never be sent: Firestore would clear every member's balance.
+  if (Object.keys(acc.b).length || lastPaid) data.b = {};
   for (const k in acc.t) data.t[k] = increment(acc.t[k]);
   for (const id in acc.b) {
     data.b[id] = {};
@@ -2583,19 +2585,20 @@ async function closeYear(Y, from, to, sum) {
     newCur = { currency: $('#cy-code').value, currencySymbol: $('#cy-sym').value.trim() || $('#cy-code').value, decimals: parseInt($('#cy-dec').value, 10), rate };
   }
   if (!confirm(t('confirmCloseYear', { label, next: yearLabel(Y + 1) }))) return;
-  const m = S.money || { t: {}, b: {} }, b = writeBatch(db);
+  const m = S.money || { t: {}, b: {} }, b = writeBatch(db), conv = v => Math.round((v || 0) / 10 ** st.decimals * newCur.rate * 10 ** newCur.decimals);
+  const nt = {}, nb = {};
+  if (newCur) {
+    for (const k in (m.t || {})) nt[k] = conv(m.t[k]);
+    for (const id in (m.b || {})) { nb[id] = {}; for (const k in m.b[id]) nb[id][k] = k === 'l' ? '' : conv(m.b[id][k]); }
+  }
   const logId = addLog(b, 'yearClosed', label + (newCur ? ` (${st.currency} → ${newCur.currency} @ ${newCur.rate})` : ''));
   b.set(D('years', String(Y)), { year: Y, label, from, to, currency: st.currency, currencySymbol: st.currencySymbol, decimals: st.decimals,
     totals: m.t || {}, balances: m.b || {}, summary: { income: sum.income, expense: sum.expense, surplus: sum.surplus, dividends: sum.dividends },
-    closedBy: S.email, closedByName: S.access.name || S.email, closedAt: serverTimestamp(), logId });
+    closedBy: S.email, closedByName: S.access.name || S.email, closedAt: serverTimestamp(), logId, ...(newCur ? { opening: { t: nt, b: nb } } : {}) });
   const upd = { currentYear: Y + 1, currencyLocked: false, version: (st.version || 1) + 1, logId, updatedAt: serverTimestamp() };
   if (newCur) {
-    const conv = v => Math.round((v || 0) / 10 ** st.decimals * newCur.rate * 10 ** newCur.decimals);
     Object.assign(upd, { currency: newCur.currency, currencySymbol: newCur.currencySymbol, decimals: newCur.decimals,
       contributionAmount: conv(st.contributionAmount), expenseLimit: conv(st.expenseLimit) });
-    const nt = {}, nb = {};
-    for (const k in (m.t || {})) nt[k] = conv(m.t[k]);
-    for (const id in (m.b || {})) { nb[id] = {}; for (const k in m.b[id]) nb[id][k] = k === 'l' ? '' : conv(m.b[id][k]); }
     b.set(D('summary', 'money'), { t: nt, b: nb, rm: {}, lastEntry: 'year-' + (Y + 1) });
     // Member-specific amounts were in the old currency: they go back to the society amount.
     const custom = indexRows().filter(r => r.regular != null);
@@ -2644,6 +2647,101 @@ async function yearView(y) {
     <h2>${t('balancesAtClose')}</h2><div class="scrollx"><table class="rtable wide"><thead><tr><th>${t('memberLabel')}</th><th>${t('tileSavings')}</th><th>${t('tileShares')}</th><th>${t('feesPaid')}</th><th>${t('outstanding')}</th></tr></thead><tbody>
       ${rows.map(r => `<tr><td>${esc(r.name)}</td><td>${mm(r.b.s)}</td><td>${mm(r.b.sh)}</td><td>${mm(r.b.f)}</td><td>${mm(r.b.lo)}</td></tr>`).join('')}</tbody></table></div></section>`);
   $('#yv-print').onclick = () => window.print();
+}
+
+// ---------- Check totals (Admin): adds up every receipt and compares ----------
+const TOTAL_NAMES = { savings: 'tileSavings', shares: 'tileShares', fees: 'tileFees', loansOut: 'tileLoans', interest: 'tileInterest', cash: 'tileCashOnly', bank: 'tileBank',
+  withdrawals: 'repWithdrawals', repaid: 'repRepayments', writtenOff: 'repWrittenOffTotal', income: 'repOtherIncome', expense: 'repExpenses', dividends: 'dividendsShared' };
+const BALANCE_NAMES = { s: 'tileSavings', sh: 'tileShares', c: 'repContributions', f: 'feesPaid', lo: 'outstanding' };
+// Everything is read from the server, so entries from other phones are included.
+async function readForCheck() {
+  for (let i = 0; i < 3; i++) {
+    const before = await getDocFromServer(D('summary', 'money'));
+    const [es, ys, ms, ls, mi, li] = await Promise.all([getDocsFromServer(C('entries')), getDocsFromServer(C('years')), getDocsFromServer(C('members')),
+      getDocsFromServer(C('loans')), getDocFromServer(D('summary', 'memberIndex')), getDocFromServer(D('summary', 'loanIndex'))]);
+    const after = await getDocFromServer(D('summary', 'money'));
+    const le = d => (d.exists() ? d.data().lastEntry : '') || '';
+    if (le(before) !== le(after)) continue; // an entry arrived meanwhile: read again
+    return { entries: es.docs.map(d => d.data()), years: ys.docs.map(d => d.data()), members: ms.docs, loans: ls.docs,
+      names: mi.exists() ? mi.data().m || {} : {}, loanList: li.exists() ? li.data().l || {} : {}, money: after.exists() ? after.data() : {}, lastEntry: le(after) };
+  }
+  throw new Error(t('ckChanged'));
+}
+function totalsFromReceipts(R) {
+  const st = S.settings, acc = { t: {}, b: {}, rm: {} };
+  // After a change of currency the sum starts from the converted figures of that year.
+  const turn = R.years.sort((a, b) => b.year - a.year).find(y => y.opening || y.currency !== st.currency || y.decimals !== st.decimals);
+  if (turn && !turn.opening) throw new Error(t('ckNoBase'));
+  if (turn) { acc.t = { ...turn.opening.t }; for (const id in turn.opening.b) acc.b[id] = { ...turn.opening.b[id] }; }
+  const list = R.entries.filter(e => e.status === 'approved' && (!turn || e.year > turn.year)), byNo = {}, last = {};
+  R.entries.forEach(e => { byNo[e.receiptNo] = e; });
+  const ms = e => (e.createdAt && e.createdAt.toMillis ? e.createdAt.toMillis() : 0);
+  list.sort((a, b) => ms(a) - ms(b)).forEach(e => {
+    if (e.type !== 'reversal') addMoney(acc, e, 1);
+    else if (byNo[e.reverses]) addMoney(acc, byNo[e.reverses], -1);
+    if (e.type === 'contribution' && e.memberId) last[e.memberId] = `${e.date}|${e.amount}`;
+  });
+  const now = R.money.b || {};
+  for (const id in acc.b) { const l = (now[id] && now[id].l) || last[id]; if (l) acc.b[id].l = l; else delete acc.b[id].l; }
+  acc.count = list.length;
+  return acc;
+}
+async function compareTotals() {
+  const R = await readForCheck(), good = totalsFromReceipts(R), rows = [], money = R.money;
+  const names = {}, loanList = {};
+  R.members.forEach(d => { const m = d.data(); names[d.id] = idxValue(m.name, m.status, m.regularAmount, m.joinDate); });
+  R.loans.forEach(d => { const l = d.data(); loanList[d.id] = liValue({ ...l, start: l.disburseDate || '' }); });
+  const diff = (label, a, b) => { if ((a || 0) !== (b || 0)) rows.push([label, a || 0, b || 0]); };
+  const keys = (a, b) => [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])];
+  for (const k of keys(money.t, good.t)) diff(TOTAL_NAMES[k] ? t(TOTAL_NAMES[k]) : k, (money.t || {})[k], good.t[k]);
+  for (const k of keys(money.rm, good.rm).sort()) diff(`${t('repRepayments')}, ${/^\d{4}-\d{2}$/.test(k) ? monthLabel(k) : k}`, (money.rm || {})[k], good.rm[k]);
+  for (const id of keys(money.b, good.b)) {
+    const a = (money.b || {})[id] || {}, g = good.b[id] || {}, name = names[id] ? parseIdx(id, names[id]).name : F.memberNo(id);
+    for (const k of keys(a, g)) if (k !== 'l') diff(`${name}: ${BALANCE_NAMES[k] ? t(BALANCE_NAMES[k]) : k}`, a[k], g[k]);
+  }
+  const wrong = (now, want) => Object.keys(want).filter(k => now[k] !== want[k]);
+  return { R, good, rows, names, loanList, badNames: wrong(R.names, names), badLoans: wrong(R.loanList, loanList) };
+}
+function checkTotals() {
+  if (!isAdmin()) return go('home');
+  view(`<section class="card"><h1>${t('navCheckTotals')}</h1><p>${t('ckIntro')}</p>
+    <button class="btn primary big block" id="ck-go">${t('ckGo')}</button><div id="ck-out" aria-live="polite"></div></section>`);
+  $('#ck-go').onclick = async () => {
+    const n0 = S.nav, btn = $('#ck-go'), out = $('#ck-out');
+    if (!navigator.onLine) return toast(t('needsNet'));
+    if (S.syncing) return toast(t('ckWait'));
+    btn.disabled = true; btn.textContent = t('ckBusy'); out.innerHTML = '';
+    let c = null, err = '';
+    try { c = await compareTotals(); } catch (e) { err = friendlyError(e); }
+    if (leftScreen(n0)) return;
+    btn.disabled = false; btn.textContent = t('ckGo');
+    if (!c) { out.innerHTML = `<p class="warn">${esc(err)}</p>`; return; }
+    const lists = c.badNames.length || c.badLoans.length;
+    if (!c.rows.length && !lists) { out.innerHTML = `<p class="ok">${t('ckOk', { n: c.good.count })}</p>`; return; }
+    out.innerHTML = `${c.rows.length ? `<p class="warn">${t('ckBad')}</p><div class="scrollx"><table class="rtable"><thead><tr><th></th><th>${t('ckSaved')}</th><th>${t('ckReceipts')}</th></tr></thead><tbody>
+      ${c.rows.slice(0, 200).map(([l, a, b]) => `<tr><td>${esc(l)}</td><td>${F.money(a)}</td><td>${F.money(b)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${lists ? `<p class="warn">${t('ckLists')}</p>` : ''}<button class="btn primary block" id="ck-fix">${t('ckFix')}</button>`;
+    $('#ck-fix').onclick = () => correctTotals(c);
+  };
+}
+async function correctTotals(c) {
+  if (!confirm(t('ckConfirm'))) return;
+  if (!navigator.onLine) return toast(t('needsNet'));
+  const btn = $('#ck-fix'); btn.disabled = true;
+  try {
+    await runTransaction(db, async tx => {
+      const mref = D('summary', 'money'), snap = await tx.get(mref);
+      // An entry saved since the check would be lost, so the check is done again instead.
+      if (((snap.exists() && snap.data().lastEntry) || '') !== c.R.lastEntry) throw new Error(t('ckChanged'));
+      const few = c.rows.slice(0, 3).map(([l, a, b]) => `${l} ${F.money(a)} → ${F.money(b)}`).join('; ');
+      const fixId = addLog(tx, 'totalsFixed', `${c.rows.length + c.badNames.length + c.badLoans.length}: ${few}`);
+      if (c.rows.length) tx.set(mref, { t: c.good.t, b: c.good.b, rm: c.good.rm, lastEntry: c.R.lastEntry, fixId });
+      if (c.badNames.length) tx.set(D('summary', 'memberIndex'), { m: Object.fromEntries(c.badNames.map(k => [k, c.names[k]])) }, { merge: true });
+      if (c.badLoans.length) tx.set(D('summary', 'loanIndex'), { l: Object.fromEntries(c.badLoans.map(k => [k, c.loanList[k]])) }, { merge: true });
+    });
+    toast(t('ckFixed'));
+    if ($('#ck-go')) $('#ck-go').click();
+  } catch (e) { btn.disabled = false; toast(friendlyError(e)); }
 }
 
 // ---------- backup and restore (encrypted with a passphrase, AES-GCM) ----------
@@ -2910,7 +3008,7 @@ async function removeSociety() {
     // 3. Last of all: notes, settings, this Admin's access and the society itself, together.
     const b = writeBatch(db);
     b.delete(at('society', 'notes')); b.delete(at('society', 'settings')); b.delete(at('access', me));
-    b.delete(placeOf(me, sid)); b.delete(doc(db, 'societies', sid));
+    b.delete(placeOf(me, sid)); b.set(doc(db, 'societies', sid), { gone: true }); // the code can never be used again
     localStorage.removeItem(lastKey());
     if (S.accessSub) S.accessSub(); S.accessSub = null; stopSettings();
     await b.commit();
